@@ -21,6 +21,8 @@ import android.os.Build;
 import android.os.BatteryManager;
 import android.os.IBinder;
 import android.os.RemoteException;
+import android.os.SystemClock;
+import java.util.Locale;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
@@ -440,6 +442,10 @@ public final class MainActivity extends Activity {
     private int densityRefreshGeneration;
 
     private DisplayManager displayManager;
+    /** Virtual-display size used when glasses mode runs without an external display. */
+    private static final int GLASSES_DEFAULT_WIDTH = 1920;
+    private static final int GLASSES_DEFAULT_HEIGHT = 1080;
+    private static final int GLASSES_DEFAULT_DPI = 320;
     private InputManager inputManager;
     private volatile boolean gamepadClearPending;
     private Display externalDisplay;
@@ -576,6 +582,22 @@ public final class MainActivity extends Activity {
     }
     private Button modeButton;
     private Button mouseRouteButton;
+    private Button glassesButton;
+    private Button glassesRecenterButton;
+    private TextView glassesStatusView;
+    private TextView glassesGeometryView;
+    private SmartisanSliderView glassesDistanceSlider;
+    private SmartisanSliderView glassesFovSlider;
+    private LinearLayout glassesGeometryRow;
+    /**
+     * Glasses mode replaces the external-display Presentation with an OpenXR session.
+     * The virtual display then renders into the SurfaceTexture owned by the native
+     * renderer instead of into a SurfaceView, so the picture reaches the CV10 panels
+     * through the MONADO CV10 runtime rather than through the system compositor.
+     */
+    private boolean glassesMode;
+    private boolean glassesStarting;
+    private final OpenXrGlasses glasses = OpenXrGlasses.get();
     private boolean mouseBound;
     private String boundMouseDescriptor;
     private View outputSurface;
@@ -609,7 +631,11 @@ public final class MainActivity extends Activity {
             status("Shizuku 主机服务已连接");
             if (startPending) {
                 startPending = false;
-                showExternalOutput();
+                if (glassesMode) {
+                    startGlassesVirtualDisplay();
+                } else {
+                    showExternalOutput();
+                }
             }
             syncSplitState();
         }
@@ -738,6 +764,7 @@ public final class MainActivity extends Activity {
         Shizuku.addBinderDeadListener(binderDeadListener);
         externalDisplay = findExternalDisplay();
         showSystemApps = preferences.getBoolean("show_system_apps", false);
+        glassesMode = preferences.getBoolean("glasses_mode", false);
         selectedIconPack = preferences.getString(PREF_APP_ICON_PACK, "");
         iconPackManager = new IconPackManager(this);
         iconPackManager.select(selectedIconPack);
@@ -771,6 +798,17 @@ public final class MainActivity extends Activity {
                 || (savedLandscapeDensity >= 140 && savedLandscapeDensity <= 600)
                 || (savedPortraitDensity >= 140 && savedPortraitDensity <= 600);
         showRoleScreen();
+        updateGlassesButton();
+        if (glassesMode) {
+            // Re-arm the OpenXR session for a previous run. Deferred so the UI is
+            // ready before the Shizuku round trip and the 30 s session timeout.
+            new Handler().postDelayed(() -> {
+                if (glassesMode && !glasses.isRunning()) {
+                    glassesMode = false;
+                    setGlassesMode(true);
+                }
+            }, 600);
+        }
         if (outputOwner == null && preferences.getBoolean("primary_density_restore_pending", false)
                 && Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
             bindShizukuService();
@@ -843,6 +881,11 @@ public final class MainActivity extends Activity {
                 Log.w(TAG, "failed to release display on activity destroy", e);
             }
             virtualDisplayId = -1;
+        }
+        glassesStatsHandler.removeCallbacks(glassesStatsTick);
+        if (outputOwner == null && (glassesMode || glasses.isRunning())) {
+            glassesMode = false;
+            try { glasses.stop(); } catch (RuntimeException e) { Log.w(TAG, "stop glasses", e); }
         }
         if (settingsDialog != null) settingsDialog.dismiss();
         try {
@@ -1016,6 +1059,14 @@ public final class MainActivity extends Activity {
         primaryActions.addView(modeButton, modeCell);
         modeButton.setOnClickListener(v -> setPortraitMode(!portraitMode));
 
+        LinearLayout glassesRow = new LinearLayout(this);
+        glassesRow.setOrientation(LinearLayout.HORIZONTAL);
+        glassesRow.setGravity(Gravity.CENTER_VERTICAL);
+        controlCard.addView(glassesRow, margins(0, 0, 0, 8));
+        glassesButton = button("眼镜模式：关");
+        glassesRow.addView(glassesButton, weighted());
+        glassesButton.setOnClickListener(v -> setGlassesMode(!glassesMode));
+
         LinearLayout secondaryActions = new LinearLayout(this);
         secondaryActions.setOrientation(LinearLayout.HORIZONTAL);
         controlCard.addView(secondaryActions, margins(0, 0, 0, 0));
@@ -1031,6 +1082,65 @@ public final class MainActivity extends Activity {
         stopCell.setMargins(dp(4), 0, 0, 0);
         secondaryActions.addView(stopButton, stopCell);
         stopButton.setOnClickListener(v -> stopOutput());
+
+        glassesGeometryRow = new LinearLayout(this);
+        glassesGeometryRow.setOrientation(LinearLayout.VERTICAL);
+        glassesGeometryRow.setVisibility(View.GONE);
+        controlCard.addView(glassesGeometryRow, margins(0, 0, 0, 0));
+
+        LinearLayout geometryHeader = new LinearLayout(this);
+        geometryHeader.setOrientation(LinearLayout.HORIZONTAL);
+        geometryHeader.setGravity(Gravity.CENTER_VERTICAL);
+        glassesGeometryRow.addView(geometryHeader, margins(0, dp(8), 0, 2));
+
+        glassesGeometryView = text("", 11, false, theme.textMuted);
+        LinearLayout.LayoutParams geometryLabelParams =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        geometryHeader.addView(glassesGeometryView, geometryLabelParams);
+
+        glassesRecenterButton = button("回正");
+        LinearLayout.LayoutParams recenterParams = new LinearLayout.LayoutParams(-2, -2);
+        recenterParams.setMargins(dp(6), 0, 0, 0);
+        geometryHeader.addView(glassesRecenterButton, recenterParams);
+        glassesRecenterButton.setOnClickListener(v -> {
+            glasses.recenter();
+            status("视点已回正");
+        });
+
+        // Distance: 1.2-4.0 m in 0.1 m steps.
+        glassesDistanceSlider = new SmartisanSliderView(this);
+        glassesDistanceSlider.setMax(28);
+        glassesDistanceSlider.setProgress(Math.round((glassesDistance() - GLASSES_MIN_DISTANCE) / 0.1f));
+        glassesGeometryRow.addView(glassesDistanceSlider, margins(0, dp(4), 0, 0));
+        glassesDistanceSlider.setListener(new SmartisanSliderView.OnSliderChangeListener() {
+            @Override public void onProgressChanged(int progress, boolean fromUser) {
+                if (!fromUser) return;
+                getPreferences(MODE_PRIVATE).edit()
+                        .putFloat(PREF_GLASSES_DISTANCE, GLASSES_MIN_DISTANCE + progress * 0.1f).apply();
+                applyGlassesGeometry();
+            }
+            @Override public void onStopTrackingTouch() { applyGlassesGeometry(); }
+        });
+
+        // Subtended angle: 28-45 degrees, the comfortable desktop range.
+        glassesFovSlider = new SmartisanSliderView(this);
+        glassesFovSlider.setMax(17);
+        glassesFovSlider.setProgress(Math.round(glassesFov() - GLASSES_MIN_FOV));
+        glassesGeometryRow.addView(glassesFovSlider, margins(0, dp(4), 0, 0));
+        glassesFovSlider.setListener(new SmartisanSliderView.OnSliderChangeListener() {
+            @Override public void onProgressChanged(int progress, boolean fromUser) {
+                if (!fromUser) return;
+                getPreferences(MODE_PRIVATE).edit()
+                        .putFloat(PREF_GLASSES_FOV, GLASSES_MIN_FOV + progress).apply();
+                applyGlassesGeometry();
+            }
+            @Override public void onStopTrackingTouch() { applyGlassesGeometry(); }
+        });
+
+        glassesStatusView = text("", 11, false, theme.textMuted);
+        glassesStatusView.setVisibility(View.GONE);
+        glassesStatusView.setPadding(0, dp(6), 0, 0);
+        controlCard.addView(glassesStatusView, margins(0, 0, 0, 0));
 
         cardDivider2 = new View(this);
         LinearLayout.LayoutParams div2Params = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
@@ -1157,6 +1267,21 @@ public final class MainActivity extends Activity {
 
     private void requestShizukuAndStart() {
         if (startPending) return;
+        if (glassesMode) {
+            // Glasses mode reaches the panels through the OpenXR runtime, so the
+            // CV10 does not have to appear as an Android external display.
+            if (glasses.sourceSurface() == null) {
+                status("眼镜模式尚未就绪，请重新打开眼镜模式");
+                return;
+            }
+            if (displayService == null) {
+                startPending = true;
+                bindShizukuService();
+            } else {
+                startGlassesVirtualDisplay();
+            }
+            return;
+        }
         externalDisplay = findExternalDisplay();
         if (externalDisplay == null) {
             status("没有检测到外接显示器");
@@ -1827,7 +1952,9 @@ public final class MainActivity extends Activity {
         int height = portraitMode ? baseWidth : baseHeight;
         try {
             Log.i(TAG, "resize=" + width + "x" + height + " dpi=" + densityDpi + " portrait=" + portraitMode);
-            setOutputBufferSize(width, height);
+            // In glasses mode the source SurfaceTexture has a fixed size and there
+            // is no output View to resize; the XR swapchain keeps its own size.
+            if (!glassesMode) setOutputBufferSize(width, height);
             if (forceDensityOverride) {
                 displayService.resizeDisplay(width, height, densityDpi);
             } else {
@@ -2005,6 +2132,17 @@ public final class MainActivity extends Activity {
         if (densitySlider != null) densitySlider.setProgress((densityDpi - 140) / 10);
         updateDensityStatus();
         Log.i(TAG, "orientation=" + (portrait ? "portrait" : "landscape"));
+        if (glassesMode) {
+            // No Presentation and no output View exist in glasses mode: the picture
+            // is drawn by the OpenXR client, so only the virtual display is resized.
+            if (modeButton != null) {
+                modeButton.setText(portraitMode ? "竖屏 · 切换横屏" : "横屏 · 切换竖屏");
+                updateModeButtonStyle();
+            }
+            if (virtualDisplayId >= 0) resizeVirtualDisplay();
+            applyGlassesGeometry();
+            return;
+        }
         View oldOutput = outputSurface;
         if (oldOutput != null && oldOutput.getParent() instanceof FrameLayout frame) {
             View nextOutput = newOutputView();
@@ -2030,6 +2168,471 @@ public final class MainActivity extends Activity {
             modeButton.setText(portraitMode ? "竖屏 · 切换横屏" : "横屏 · 切换竖屏");
             updateModeButtonStyle();
         }
+    }
+
+
+    // ---------------------------------------------------------------------
+    // Glasses mode (MONADO CV10 OpenXR output)
+    // ---------------------------------------------------------------------
+
+    private void setGlassesMode(boolean enabled) {
+        if (glassesStarting) return;
+        if (glassesMode == enabled) return;
+        if (enabled) {
+            enableGlassesMode();
+        } else {
+            disableGlassesMode();
+        }
+    }
+
+    private void enableGlassesMode() {
+        if (glassesStarting) return;
+        glassesStarting = true;
+        updateGlassesButton();
+        showGlassesStatus("正在启动 OpenXR 会话…");
+
+        // A Presentation would fight the OpenXR session for the external display,
+        // so the virtual display is retargeted into the OpenXR source surface.
+        if (virtualDisplayId >= 0) {
+            try { displayService.releaseDisplay(); } catch (RemoteException ignored) { }
+            virtualDisplayId = -1;
+        }
+        if (presentation != null) {
+            try { presentation.dismiss(); } catch (RuntimeException ignored) { }
+            presentation = null;
+        }
+        outputSurface = previousOutputSurface = null;
+        mousePointerView = null;
+
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        if (densityDpi <= 0) densityDpi = GLASSES_DEFAULT_DPI;
+
+        final int displayWidth = width;
+        final int displayHeight = height;
+        new Thread(() -> {
+            boolean started;
+            String error = null;
+            try {
+                started = glasses.start(this, displayWidth, displayHeight);
+                if (!started) error = glasses.lastError();
+            } catch (Throwable t) {
+                started = false;
+                error = String.valueOf(t);
+            }
+            final boolean ok = started;
+            final String failure = error;
+            runOnUiThread(() -> {
+                glassesStarting = false;
+                if (!ok) {
+                    glassesMode = false;
+                    getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", false).apply();
+                    updateGlassesButton();
+                    showGlassesStatus("眼镜模式启动失败：" + (failure == null ? "未知错误" : failure), true);
+                    status("眼镜模式启动失败：" + failure);
+                    restoreExternalOutput();
+                    return;
+                }
+                glassesMode = true;
+                getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", true).apply();
+                applyGlassesGeometry();
+                updateGlassesButton();
+                showGlassesStatus("OpenXR 会话运行中 · " + glasses.stats());
+                KeepAliveService.start(MainActivity.this);
+                attachGlassesTrackpad();
+                startGlassesVirtualDisplay();
+                scheduleGlassesStats();
+                status("眼镜模式已开启，虚拟屏输出到 CV10");
+            });
+        }, "boxscreen-xr-start").start();
+    }
+
+    private void disableGlassesMode() {
+        glassesMode = false;
+        glassesStarting = false;
+        glassesStatsHandler.removeCallbacks(glassesStatsTick);
+        detachGlassesTrackpad();
+        stopGlassesVirtualDisplay();
+        try {
+            glasses.stop();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "stopping the OpenXR session failed", e);
+        }
+        getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", false).apply();
+        updateGlassesButton();
+        showGlassesStatus("");
+        restoreExternalOutput();
+        status("眼镜模式已关闭");
+    }
+
+    private final Handler glassesStatsHandler = new Handler();
+    private final Runnable glassesStatsTick = new Runnable() {
+        @Override public void run() {
+            if (!glassesMode) return;
+            showGlassesStatus("OpenXR 会话运行中 · " + glasses.stats());
+            updateGlassesGeometryLabel();
+            glassesStatsHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private void scheduleGlassesStats() {
+        glassesStatsHandler.removeCallbacks(glassesStatsTick);
+        glassesStatsHandler.postDelayed(glassesStatsTick, 1000);
+    }
+
+    private static final String PREF_GLASSES_DISTANCE = "glasses_distance";
+    private static final String PREF_GLASSES_FOV = "glasses_fov";
+    private static final String PREF_GLASSES_YAW = "glasses_yaw";
+    private static final float GLASSES_DEFAULT_DISTANCE = 2.0f;
+    private static final float GLASSES_DEFAULT_FOV = 38.0f;
+    private static final float GLASSES_MIN_DISTANCE = 1.2f;
+    private static final float GLASSES_MAX_DISTANCE = 4.0f;
+    private static final float GLASSES_MIN_FOV = 28.0f;
+    private static final float GLASSES_MAX_FOV = 45.0f;
+
+    private float glassesDistance() {
+        float value = getPreferences(MODE_PRIVATE).getFloat(PREF_GLASSES_DISTANCE, GLASSES_DEFAULT_DISTANCE);
+        return Math.max(GLASSES_MIN_DISTANCE, Math.min(GLASSES_MAX_DISTANCE, value));
+    }
+
+    private float glassesFov() {
+        float value = getPreferences(MODE_PRIVATE).getFloat(PREF_GLASSES_FOV, GLASSES_DEFAULT_FOV);
+        return Math.max(GLASSES_MIN_FOV, Math.min(GLASSES_MAX_FOV, value));
+    }
+
+    private float glassesYaw() {
+        return getPreferences(MODE_PRIVATE).getFloat(PREF_GLASSES_YAW, 0f);
+    }
+
+    /**
+     * Pushes the current screen geometry to the OpenXR client. The native side derives
+     * the physical size from the virtual display aspect ratio, so the panel keeps a
+     * comfortable subtended angle whatever resolution or orientation is in use.
+     */
+    private void applyGlassesGeometry() {
+        if (!glasses.isRunning()) return;
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        float aspect = (float) width / (float) height;
+        glasses.setScreen(aspect, glassesDistance(), glassesFov(), glassesYaw());
+        updateGlassesGeometryLabel();
+    }
+
+    private void updateGlassesGeometryLabel() {
+        if (glassesGeometryView == null) return;
+        float[] geometry = glasses.screenGeometry();
+        if (geometry == null) {
+            glassesGeometryView.setText("");
+            return;
+        }
+        glassesGeometryView.setText(String.format(Locale.ROOT,
+                "屏幕 %.2f×%.2f m · 距离 %.1f m · 张角 %.0f°",
+                geometry[0], geometry[1], geometry[2], geometry[3]));
+    }
+
+    private void updateGlassesButton() {
+        if (glassesButton == null) return;
+        if (glassesStarting) {
+            glassesButton.setText("眼镜模式：启动中…");
+        } else {
+            glassesButton.setText(glassesMode ? "眼镜模式：开" : "眼镜模式：关");
+        }
+        if (glassesGeometryRow != null) {
+            glassesGeometryRow.setVisibility(glassesMode ? View.VISIBLE : View.GONE);
+        }
+        if (glassesMode) updateGlassesGeometryLabel();
+    }
+
+    private void showGlassesStatus(String text) {
+        showGlassesStatus(text, false);
+    }
+
+    private void showGlassesStatus(String text, boolean isError) {
+        if (glassesStatusView == null) return;
+        if (text == null || text.isEmpty()) {
+            glassesStatusView.setVisibility(View.GONE);
+            return;
+        }
+        glassesStatusView.setVisibility(View.VISIBLE);
+        glassesStatusView.setText(text);
+        glassesStatusView.setTextColor(isError && theme != null ? theme.softRedText : theme.textMuted);
+    }
+
+    /** Restores the normal Presentation path after glasses mode is turned off. */
+    private void restoreExternalOutput() {
+        if (displayService == null) {
+            startPending = true;
+            bindShizukuService();
+            return;
+        }
+        externalDisplay = findExternalDisplay();
+        if (externalDisplay == null) {
+            status("未检测到外接显示器，已回到手机控制界面");
+            updateMonitorLabel();
+            return;
+        }
+        if (baseWidth <= 0 || baseHeight <= 0) {
+            Display.Mode mode = externalDisplay.getMode();
+            baseWidth = mode.getPhysicalWidth();
+            baseHeight = mode.getPhysicalHeight();
+            if (baseWidth < baseHeight) {
+                int swap = baseWidth;
+                baseWidth = baseHeight;
+                baseHeight = swap;
+            }
+        }
+        showExternalOutput();
+    }
+
+    private void startGlassesVirtualDisplay() {
+        if (displayService == null || !glassesMode) {
+            startPending = true;
+            bindShizukuService();
+            return;
+        }
+        Surface surface = glasses.sourceSurface();
+        if (surface == null || !surface.isValid()) {
+            status("眼镜模式没有可用的输出面");
+            return;
+        }
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        try {
+            virtualDisplayId = displayService.createDisplay("BoxScreen Glasses", width, height,
+                    densityDpi, surface, captureBlockedDisplay, false);
+            updateMouseRouteButton();
+            status("虚拟屏已创建到眼镜画面，display ID=" + virtualDisplayId);
+            launchPendingApp();
+        } catch (RemoteException | RuntimeException e) {
+            Log.e(TAG, "creating the glasses virtual display failed", e);
+            virtualDisplayId = -1;
+            status("创建眼镜虚拟屏失败：" + e.getMessage());
+        }
+    }
+
+    private void stopGlassesVirtualDisplay() {
+        if (displayService != null && virtualDisplayId >= 0) {
+            try { displayService.releaseDisplay(); } catch (RemoteException ignored) { }
+        }
+        virtualDisplayId = -1;
+    }
+
+    /**
+     * In glasses mode the CV10 panels are not an Android display, so there is no
+     * system cursor and no Presentation window to draw one on. Pointer input comes
+     * from the phone screen, which acts as a trackpad: the wearer moves their finger
+     * and the relative motion is injected into the glasses virtual display. It also
+     * comes from a physical mouse, whose hover and button events arrive here through
+     * {@link GlassesTrackpad#onGenericMotionEvent}.
+     */
+    private final class GlassesTrackpad extends View {
+        private float lastX;
+        private float lastY;
+        private boolean tracking;
+        private boolean moved;
+
+        GlassesTrackpad(Context context) {
+            super(context);
+            setBackgroundColor(0x00000000);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    lastX = event.getX();
+                    lastY = event.getY();
+                    tracking = true;
+                    moved = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    if (!tracking) return true;
+                    float dx = event.getX() - lastX;
+                    float dy = event.getY() - lastY;
+                    lastX = event.getX();
+                    lastY = event.getY();
+                    if (Math.abs(dx) + Math.abs(dy) > 0f) moved = true;
+                    movePointer(dx, dy);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    tracking = false;
+                    // A tap without movement is a click, exactly like a laptop trackpad.
+                    if (!moved) clickPointer();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    tracking = false;
+                    return true;
+                default:
+                    return super.onTouchEvent(event);
+            }
+        }
+
+        @Override public boolean onGenericMotionEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_HOVER_MOVE:
+                    movePointer(event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
+                            event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
+                    return true;
+                case MotionEvent.ACTION_SCROLL: {
+                    float amount = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                    scrollPointer(amount);
+                    return true;
+                }
+                case MotionEvent.ACTION_BUTTON_PRESS:
+                    if (event.getActionButton() == MotionEvent.BUTTON_PRIMARY) {
+                        injectGlassesPointer(pointerX, pointerY, MotionEvent.ACTION_DOWN);
+                        return true;
+                    }
+                    return super.onGenericMotionEvent(event);
+                case MotionEvent.ACTION_BUTTON_RELEASE:
+                    if (event.getActionButton() == MotionEvent.BUTTON_PRIMARY) {
+                        injectGlassesPointer(pointerX, pointerY, MotionEvent.ACTION_UP);
+                        return true;
+                    }
+                    return super.onGenericMotionEvent(event);
+                default:
+                    return super.onGenericMotionEvent(event);
+            }
+        }
+    }
+
+    /** Normalised pointer position inside the virtual display (0..1 on both axes). */
+    private float pointerX = 0.5f;
+    private float pointerY = 0.5f;
+    private GlassesTrackpad glassesTrackpad;
+
+    /** Maps relative finger/mouse motion to a fraction of the virtual display size. */
+    private void movePointer(float dx, float dy) {
+        if (!glassesMode) return;
+        float width = Math.max(1f, glassesTrackpad == null ? 1f : glassesTrackpad.getWidth());
+        float height = Math.max(1f, glassesTrackpad == null ? 1f : glassesTrackpad.getHeight());
+        // Scale relative motion so a full trackpad width crosses the whole panel.
+        pointerX = clamp01(pointerX + dx / width);
+        pointerY = clamp01(pointerY + dy / height);
+        injectGlassesPointer(pointerX, pointerY, MotionEvent.ACTION_MOVE);
+    }
+
+    private void clickPointer() {
+        if (!glassesMode) return;
+        injectGlassesPointer(pointerX, pointerY, MotionEvent.ACTION_DOWN);
+        injectGlassesPointer(pointerX, pointerY, MotionEvent.ACTION_UP);
+    }
+
+    private void scrollPointer(float amount) {
+        if (!glassesMode || amount == 0f) return;
+        final float value = amount < 0f ? -1f : 1f;
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        final float px = pointerX * width;
+        final float py = pointerY * height;
+        final int displayId = virtualDisplayId;
+        final IDisplayService service = displayService;
+        if (service == null || displayId < 0) return;
+        // MotionEvent has no public axis setters, so the whole event is described
+        // through the generic builder that takes explicit pointer coordinates.
+        long now = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties properties = new MotionEvent.PointerProperties();
+        properties.id = 0;
+        properties.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+        coords.x = px;
+        coords.y = py;
+        coords.setAxisValue(MotionEvent.AXIS_VSCROLL, value);
+        MotionEvent event = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1,
+                new MotionEvent.PointerProperties[]{properties},
+                new MotionEvent.PointerCoords[]{coords},
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        try {
+            service.injectInputEvent(event, displayId);
+        } catch (RemoteException | RuntimeException e) {
+            Log.w(TAG, "scroll injection failed", e);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private static float clamp01(float value) {
+        return value < 0f ? 0f : (value > 1f ? 1f : value);
+    }
+
+    /**
+     * Injects a synthesised pointer event into the glasses virtual display.
+     *
+     * @param x normalised horizontal position (0..1)
+     * @param y normalised vertical position (0..1)
+     * @param action one of {@link MotionEvent#ACTION_DOWN}, {@link MotionEvent#ACTION_MOVE},
+     *               {@link MotionEvent#ACTION_UP}
+     */
+    boolean injectGlassesPointer(float x, float y, int action) {
+        if (!glassesMode || virtualDisplayId < 0 || displayService == null) return false;
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        float px = Math.max(0f, Math.min(width - 1f, x * width));
+        float py = Math.max(0f, Math.min(height - 1f, y * height));
+        long now = SystemClock.uptimeMillis();
+        if (action == MotionEvent.ACTION_DOWN) glassesPointerDownTime = now;
+        MotionEvent event = MotionEvent.obtain(glassesPointerDownTime, now, action, px, py, 0);
+        try {
+            event.setSource(InputDevice.SOURCE_MOUSE);
+            return displayService.injectInputEvent(event, virtualDisplayId);
+        } catch (RemoteException | RuntimeException e) {
+            Log.w(TAG, "pointer injection failed", e);
+            return false;
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private long glassesPointerDownTime;
+
+    /**
+     * Installs the trackpad overlay that feeds pointer input into the glasses display.
+     * It has to sit on top of the phone UI but stay transparent, and it must be
+     * focusable so a physical mouse hovering over the phone keeps delivering motion.
+     */
+    private void attachGlassesTrackpad() {
+        if (glassesTrackpad != null || rootLayout == null) return;
+        glassesTrackpad = new GlassesTrackpad(this);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        glassesTrackpad.setFocusable(true);
+        glassesTrackpad.setFocusableInTouchMode(true);
+        rootLayout.addView(glassesTrackpad, params);
+        pointerX = 0.5f;
+        pointerY = 0.5f;
+    }
+
+    private void detachGlassesTrackpad() {
+        if (glassesTrackpad == null || rootLayout == null) return;
+        rootLayout.removeView(glassesTrackpad);
+        glassesTrackpad = null;
+    }
+
+    /** Re-creates the virtual display after a mode or size change while glasses mode is on. */
+    private void recreateGlassesDisplay() {
+        if (!glassesMode) return;
+        stopGlassesVirtualDisplay();
+        startGlassesVirtualDisplay();
     }
 
     private void stopOutput() {
@@ -2062,6 +2665,16 @@ public final class MainActivity extends Activity {
         }
         outputSurface = previousOutputSurface = null;
         transitionFramesRemaining = 0;
+        if (glassesMode || glassesStarting || glasses.isRunning()) {
+            glassesMode = false;
+            glassesStarting = false;
+            glassesStatsHandler.removeCallbacks(glassesStatsTick);
+            detachGlassesTrackpad();
+            try { glasses.stop(); } catch (RuntimeException e) { Log.w(TAG, "stop glasses", e); }
+            getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", false).apply();
+            updateGlassesButton();
+            showGlassesStatus("");
+        }
         KeepAliveService.stop(this);
         status("虚拟屏已停止");
     }

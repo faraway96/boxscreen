@@ -1,0 +1,1426 @@
+// SPDX-License-Identifier: MIT
+//
+// BoxScreen glasses-mode OpenXR client.
+//
+// Renders the BoxScreen virtual display into a world-locked quad using the
+// MONADO CV10 runtime. The virtual display writes into a SurfaceTexture whose
+// external GL texture is created inside the OpenXR EGL context, so the capture
+// path is zero-copy: VirtualDisplay -> SurfaceTexture -> GL_TEXTURE_EXTERNAL_OES
+// -> XR swapchain -> XR composition layer.
+
+#include <android/log.h>
+#include <jni.h>
+
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <algorithm>
+
+#define LOG_TAG "BoxScreenXR"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+constexpr int kMaxSwapchainImages = 8;
+constexpr XrSessionState kSessionUnknown = XR_SESSION_STATE_UNKNOWN;
+
+std::mutex g_error_mutex;
+std::string g_last_error;
+
+void
+set_error(const std::string &message)
+{
+	std::lock_guard<std::mutex> lock(g_error_mutex);
+	g_last_error = message;
+	LOGE("%s", message.c_str());
+}
+
+std::string
+get_error()
+{
+	std::lock_guard<std::mutex> lock(g_error_mutex);
+	return g_last_error;
+}
+
+const char *
+xr_result_name(XrResult r)
+{
+	switch (r) {
+	case XR_SUCCESS: return "XR_SUCCESS";
+	case XR_TIMEOUT_EXPIRED: return "XR_TIMEOUT_EXPIRED";
+	case XR_SESSION_LOSS_PENDING: return "XR_SESSION_LOSS_PENDING";
+	case XR_EVENT_UNAVAILABLE: return "XR_EVENT_UNAVAILABLE";
+	case XR_ERROR_RUNTIME_FAILURE: return "XR_ERROR_RUNTIME_FAILURE";
+	case XR_ERROR_RUNTIME_UNAVAILABLE: return "XR_ERROR_RUNTIME_UNAVAILABLE";
+	case XR_ERROR_HANDLE_INVALID: return "XR_ERROR_HANDLE_INVALID";
+	case XR_ERROR_INSTANCE_LOST: return "XR_ERROR_INSTANCE_LOST";
+	case XR_ERROR_FUNCTION_UNSUPPORTED: return "XR_ERROR_FUNCTION_UNSUPPORTED";
+	case XR_ERROR_FEATURE_UNSUPPORTED: return "XR_ERROR_FEATURE_UNSUPPORTED";
+	case XR_ERROR_VALIDATION_FAILURE: return "XR_ERROR_VALIDATION_FAILURE";
+	case XR_ERROR_EXTENSION_NOT_PRESENT: return "XR_ERROR_EXTENSION_NOT_PRESENT";
+	case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
+	case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
+	default: return "XR_ERROR_<other>";
+	}
+}
+
+XrQuaternionf
+quat_multiply(const XrQuaternionf &a, const XrQuaternionf &b)
+{
+	XrQuaternionf out;
+	out.w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z;
+	out.x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y;
+	out.y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x;
+	out.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
+	return out;
+}
+
+XrVector3f
+quat_rotate(const XrQuaternionf &q, const XrVector3f &v)
+{
+	// v' = v + 2 * q.xyz x (q.xyz x v + q.w * v)
+	const float tx = q.y * v.z - q.z * v.y + q.w * v.x;
+	const float ty = q.z * v.x - q.x * v.z + q.w * v.y;
+	const float tz = q.x * v.y - q.y * v.x + q.w * v.z;
+	XrVector3f out;
+	out.x = v.x + 2.0f * (q.y * tz - q.z * ty);
+	out.y = v.y + 2.0f * (q.z * tx - q.x * tz);
+	out.z = v.z + 2.0f * (q.x * ty - q.y * tx);
+	return out;
+}
+
+/** out = a * b for rigid transforms (parent * child). */
+XrPosef
+pose_multiply(const XrPosef &a, const XrPosef &b)
+{
+	XrPosef out;
+	out.orientation = quat_multiply(a.orientation, b.orientation);
+	const XrVector3f rotated = quat_rotate(a.orientation, b.position);
+	out.position.x = a.position.x + rotated.x;
+	out.position.y = a.position.y + rotated.y;
+	out.position.z = a.position.z + rotated.z;
+	return out;
+}
+
+int64_t
+now_ns()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+// ---------------------------------------------------------------------------
+// GL
+// ---------------------------------------------------------------------------
+
+const char *kVertexShader = R"GLSL(#version 300 es
+in vec2 aPos;
+in vec2 aUv;
+uniform mat4 uTexMatrix;
+out vec2 vUv;
+void main() {
+	vUv = (uTexMatrix * vec4(aUv, 0.0, 1.0)).xy;
+	gl_Position = vec4(aPos, 0.0, 1.0);
+}
+)GLSL";
+
+const char *kFragmentShader = R"GLSL(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES uTex;
+in vec2 vUv;
+out vec4 oColor;
+void main() {
+	oColor = texture(uTex, vUv);
+}
+)GLSL";
+
+GLuint
+compile_shader(GLenum type, const char *source, const char *label)
+{
+	GLuint shader = glCreateShader(type);
+	if (shader == 0) {
+		set_error(std::string("glCreateShader failed for ") + label);
+		return 0;
+	}
+	glShaderSource(shader, 1, &source, nullptr);
+	glCompileShader(shader);
+	GLint ok = 0;
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		char log[1024] = {};
+		glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
+		set_error(std::string(label) + " compile failed: " + log);
+		glDeleteShader(shader);
+		return 0;
+	}
+	return shader;
+}
+
+// ---------------------------------------------------------------------------
+// SurfaceTexture bridge (JNI calls into android.graphics.SurfaceTexture)
+// ---------------------------------------------------------------------------
+
+struct SurfaceTextureBridge
+{
+	JavaVM *vm = nullptr;
+	jclass cls = nullptr;
+	jmethodID update_tex_image = nullptr;
+	jmethodID get_transform_matrix = nullptr;
+	jobject object = nullptr;
+
+	bool
+	prepare(JNIEnv *env)
+	{
+		if (cls != nullptr) {
+			return true;
+		}
+		jclass local = env->FindClass("android/graphics/SurfaceTexture");
+		if (local == nullptr) {
+			env->ExceptionClear();
+			set_error("android/graphics/SurfaceTexture is unavailable");
+			return false;
+		}
+		cls = static_cast<jclass>(env->NewGlobalRef(local));
+		env->DeleteLocalRef(local);
+		update_tex_image = env->GetMethodID(cls, "updateTexImage", "()V");
+		get_transform_matrix = env->GetMethodID(cls, "getTransformMatrix", "([F)V");
+		if (update_tex_image == nullptr || get_transform_matrix == nullptr) {
+			env->ExceptionClear();
+			set_error("SurfaceTexture method lookup failed");
+			return false;
+		}
+		return true;
+	}
+
+	void
+	set_object(JNIEnv *env, jobject st)
+	{
+		if (object != nullptr) {
+			env->DeleteGlobalRef(object);
+			object = nullptr;
+		}
+		if (st != nullptr) {
+			object = env->NewGlobalRef(st);
+		}
+	}
+
+	void
+	release(JNIEnv *env)
+	{
+		if (object != nullptr) {
+			env->DeleteGlobalRef(object);
+			object = nullptr;
+		}
+		if (cls != nullptr) {
+			env->DeleteGlobalRef(cls);
+			cls = nullptr;
+		}
+	}
+};
+
+// ---------------------------------------------------------------------------
+// GlassesClient
+// ---------------------------------------------------------------------------
+
+class GlassesClient
+{
+public:
+	~GlassesClient() { stop(); }
+
+	bool
+	start(JNIEnv *env, jobject activity)
+	{
+		if (env == nullptr) {
+			set_error("start called without a JNIEnv");
+			return false;
+		}
+		if (env->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
+			set_error("cannot obtain the JavaVM");
+			return false;
+		}
+		bridge.vm = vm;
+		if (!bridge.prepare(env)) {
+			return false;
+		}
+		activity_ref = env->NewGlobalRef(activity);
+		if (activity_ref == nullptr) {
+			set_error("cannot hold the Activity reference");
+			return false;
+		}
+
+		running.store(true);
+
+		std::unique_lock<std::mutex> lock(source_mutex);
+		thread = std::thread([this] { thread_main(); });
+		const bool ready = source_cv.wait_for(lock, std::chrono::seconds(30),
+		                                      [this] { return source_ready || startup_failed; });
+		lock.unlock();
+
+		if (!ready || !source_ready) {
+			set_error(get_error().empty() ? "timed out creating the OpenXR session" : get_error());
+			running.store(false);
+			if (thread.joinable()) {
+				thread.join();
+			}
+			release_activity(env);
+			return false;
+		}
+		return true;
+	}
+
+	void
+	stop()
+	{
+		running.store(false);
+		if (thread.joinable()) {
+			thread.join();
+		}
+		std::lock_guard<std::mutex> lock(client_mutex);
+		JNIEnv *env = nullptr;
+		bool attached = false;
+		if (vm != nullptr) {
+			if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+				if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+					attached = true;
+				}
+			}
+		}
+		if (env != nullptr) {
+			bridge.release(env);
+			release_activity(env);
+		}
+		if (attached) {
+			vm->DetachCurrentThread();
+		}
+	}
+
+	void
+	attach_surface_texture(JNIEnv *env)
+	{
+		std::lock_guard<std::mutex> lock(client_mutex);
+		bridge.set_object(env, surface_texture);
+	}
+
+	// Human-factors bounds. Sources: ISO 9241-303 recommends 35"-40" vertical
+	// viewing distance for a desktop display; Apple Vision Pro and Quest desktop
+	// defaults land at 28-45 degrees horizontal subtended angle. Below 1.2 m the
+	// virtual display becomes hard to scan; beyond 4 m the CV10 panel resolution
+	// (2240x2240 per eye) stops supporting readable text.
+	static constexpr float kMinDistanceM = 1.2f;
+	static constexpr float kMaxDistanceM = 4.0f;
+	static constexpr float kDefaultDistanceM = 2.0f;
+	static constexpr float kMinHorizontalFovDeg = 28.0f;
+	static constexpr float kMaxHorizontalFovDeg = 45.0f;
+	static constexpr float kDefaultHorizontalFovDeg = 38.0f;
+	static constexpr float kVerticalOffsetM = -0.04f;
+
+	/**
+	 * Places the world-locked screen.
+	 *
+	 * @param aspectRatio virtual display width / height; drives the physical size
+	 * @param distanceM   requested viewing distance, clamped to kMin/kMaxDistanceM
+	 * @param horizontalFovDeg requested subtended angle, clamped to kMin/kMaxHorizontalFovDeg
+	 * @param yawDeg      yaw offset for a side-by-side position
+	 */
+	void
+	set_screen(float aspectRatio, float distanceM, float horizontalFovDeg, float yawDeg)
+	{
+		const float aspect = std::isfinite(aspectRatio) && aspectRatio > 0.1f ? aspectRatio : 16.0f / 9.0f;
+		const float distance = std::clamp(distanceM > 0.0f ? distanceM : kDefaultDistanceM,
+		                                  kMinDistanceM, kMaxDistanceM);
+		const float fov_deg = std::clamp(horizontalFovDeg > 0.0f ? horizontalFovDeg : kDefaultHorizontalFovDeg,
+		                                 kMinHorizontalFovDeg, kMaxHorizontalFovDeg);
+
+		// width = 2 * d * tan(fov/2); height follows from the display aspect ratio.
+		const float half_fov_rad = (fov_deg * 0.5f) * 3.14159265358979f / 180.0f;
+		const float width_m = 2.0f * distance * std::tan(half_fov_rad);
+		const float height_m = width_m / aspect;
+
+		screen_aspect.store(aspect);
+		screen_distance_m.store(distance);
+		screen_width_m.store(width_m);
+		screen_height_m.store(height_m);
+		screen_fov_deg.store(fov_deg);
+		screen_yaw_deg.store(yawDeg);
+		LOGI("screen geometry: aspect=%.3f distance=%.2fm fov=%.1fdeg size=%.2fx%.2fm",
+		     aspect, distance, fov_deg, width_m, height_m);
+	}
+
+	/** Re-centres the panel on the current head direction on the next frame. */
+	void
+	request_recenter()
+	{
+		recenter_requested.store(true);
+	}
+
+	/** width, height, distance, fov in that order. */
+	void
+	screen_geometry(float out[4]) const
+	{
+		out[0] = screen_width_m.load();
+		out[1] = screen_height_m.load();
+		out[2] = screen_distance_m.load();
+		out[3] = screen_fov_deg.load();
+	}
+
+	std::string
+	stats()
+	{
+		char buf[320];
+		const long long rendered = frames_rendered.load();
+		const int64_t start = stats_start_ns.load();
+		const double seconds = start == 0 ? 0.0 : static_cast<double>(now_ns() - start) / 1e9;
+		const double fps = seconds > 0.5 ? static_cast<double>(rendered) / seconds : 0.0;
+		snprintf(buf, sizeof(buf), "state=%s frames=%lld fps=%.1f layer=%dx%d tex=%u",
+		         session_state_name(session_state.load()), rendered, fps, swapchain_width.load(),
+		         swapchain_height.load(), static_cast<unsigned>(source_texture.load()));
+		return std::string(buf);
+	}
+
+	static const char *
+	session_state_name(XrSessionState state)
+	{
+		switch (state) {
+		case XR_SESSION_STATE_IDLE: return "IDLE";
+		case XR_SESSION_STATE_READY: return "READY";
+		case XR_SESSION_STATE_SYNCHRONIZED: return "SYNCHRONIZED";
+		case XR_SESSION_STATE_VISIBLE: return "VISIBLE";
+		case XR_SESSION_STATE_FOCUSED: return "FOCUSED";
+		case XR_SESSION_STATE_STOPPING: return "STOPPING";
+		case XR_SESSION_STATE_EXITING: return "EXITING";
+		case XR_SESSION_STATE_LOSS_PENDING: return "LOSS_PENDING";
+		default: return "UNKNOWN";
+		}
+	}
+
+	void
+	set_requested_size(int width, int height)
+	{
+		requested_width.store(width > 0 ? width : 1920);
+		requested_height.store(height > 0 ? height : 1080);
+	}
+
+	GLuint source_texture_id() const { return source_texture.load(); }
+	int swapchain_width_px() const { return swapchain_width.load(); }
+	int swapchain_height_px() const { return swapchain_height.load(); }
+
+private:
+	void
+	release_activity(JNIEnv *env)
+	{
+		if (activity_ref != nullptr) {
+			env->DeleteGlobalRef(activity_ref);
+			activity_ref = nullptr;
+		}
+	}
+
+	void
+	notify_result(bool success)
+	{
+		{
+			std::lock_guard<std::mutex> lock(source_mutex);
+			source_ready = success;
+			startup_failed = !success;
+		}
+		source_cv.notify_all();
+	}
+
+	void
+	thread_main()
+	{
+		JNIEnv *env = nullptr;
+		bool attached = false;
+		if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+			if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+				attached = true;
+			}
+		}
+		if (env == nullptr) {
+			set_error("the render thread could not attach to the JVM");
+			running.store(false);
+			notify_result(false);
+			return;
+		}
+
+		const bool ok = init_all(env);
+		notify_result(ok);
+		if (ok) {
+			render_loop(env);
+		}
+		teardown();
+		if (attached) {
+			vm->DetachCurrentThread();
+		}
+		running.store(false);
+	}
+
+	bool
+	init_all(JNIEnv *env)
+	{
+		return init_instance() && init_egl() && init_source_texture(env) && init_session() &&
+		       init_swapchain() && init_gl();
+	}
+
+	bool
+	init_instance()
+	{
+		uint32_t ext_count = 0;
+		XrResult r = xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrEnumerateInstanceExtensionProperties -> ") + xr_result_name(r));
+			return false;
+		}
+		std::vector<XrExtensionProperties> exts(ext_count, {XR_TYPE_EXTENSION_PROPERTIES});
+		if (ext_count > 0) {
+			r = xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, exts.data());
+			if (XR_FAILED(r)) {
+				set_error(std::string("extension enumeration -> ") + xr_result_name(r));
+				return false;
+			}
+		}
+
+		bool has_create = false;
+		bool has_es = false;
+		std::string available;
+		for (uint32_t i = 0; i < ext_count; ++i) {
+			available += exts[i].extensionName;
+			available += ' ';
+			if (std::strcmp(exts[i].extensionName, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME) == 0) {
+				has_create = true;
+			}
+			if (std::strcmp(exts[i].extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) {
+				has_es = true;
+			}
+		}
+		LOGI("runtime instance extensions: %s", available.c_str());
+
+		if (!has_es) {
+			set_error("the runtime does not expose XR_KHR_opengl_es_enable");
+			return false;
+		}
+		if (!has_create) {
+			set_error("the runtime does not expose XR_KHR_android_create_instance");
+			return false;
+		}
+
+		const char *enabled[2] = {
+		    XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
+		    XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
+		};
+
+		XrInstanceCreateInfoAndroidKHR android_info{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+		android_info.applicationVM = vm;
+		android_info.applicationActivity = activity_ref;
+
+		XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+		create_info.next = &android_info;
+		create_info.enabledExtensionCount = 2;
+		create_info.enabledExtensionNames = enabled;
+		std::strncpy(create_info.applicationInfo.applicationName, "BoxScreen",
+		             XR_MAX_APPLICATION_NAME_SIZE - 1);
+		create_info.applicationInfo.applicationVersion = 1;
+		std::strncpy(create_info.applicationInfo.engineName, "BoxScreen", XR_MAX_ENGINE_NAME_SIZE - 1);
+		create_info.applicationInfo.engineVersion = 1;
+		create_info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+
+		r = xrCreateInstance(&create_info, &instance);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateInstance -> ") + xr_result_name(r) +
+			          " (is Monado CV10 selected in the OpenXR Runtime Broker?)");
+			return false;
+		}
+
+		XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+		if (XR_SUCCEEDED(xrGetInstanceProperties(instance, &props))) {
+			LOGI("runtime: %s %u.%u.%u", props.runtimeName, XR_VERSION_MAJOR(props.runtimeVersion),
+			     XR_VERSION_MINOR(props.runtimeVersion), XR_VERSION_PATCH(props.runtimeVersion));
+		}
+
+		XrSystemGetInfo system_info{XR_TYPE_SYSTEM_GET_INFO};
+		system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+		r = xrGetSystem(instance, &system_info, &system_id);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrGetSystem -> ") + xr_result_name(r) +
+			          " (is the CV10 connected and its USB access granted?)");
+			return false;
+		}
+
+		XrSystemProperties sys_props{XR_TYPE_SYSTEM_PROPERTIES};
+		if (XR_SUCCEEDED(xrGetSystemProperties(instance, system_id, &sys_props))) {
+			LOGI("system name='%s' maxSwapchain=%ux%u", sys_props.systemName,
+			     sys_props.graphicsProperties.maxSwapchainImageWidth,
+			     sys_props.graphicsProperties.maxSwapchainImageHeight);
+			max_swapchain_width.store(static_cast<int>(sys_props.graphicsProperties.maxSwapchainImageWidth));
+			max_swapchain_height.store(static_cast<int>(sys_props.graphicsProperties.maxSwapchainImageHeight));
+		}
+
+		PFN_xrVoidFunction raw = nullptr;
+		r = xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR", &raw);
+		if (XR_FAILED(r) || raw == nullptr) {
+			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR -> ") + xr_result_name(r));
+			return false;
+		}
+		fn_get_gles_requirements = reinterpret_cast<PFN_xrGetOpenGLESGraphicsRequirementsKHR>(raw);
+		return true;
+	}
+
+	bool
+	init_egl()
+	{
+		XrGraphicsRequirementsOpenGLESKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
+		const XrResult r = fn_get_gles_requirements(instance, system_id, &requirements);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR call -> ") + xr_result_name(r));
+			return false;
+		}
+
+		egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+		if (egl_display == EGL_NO_DISPLAY) {
+			set_error("eglGetDisplay failed");
+			return false;
+		}
+		EGLint major = 0;
+		EGLint minor = 0;
+		if (!eglInitialize(egl_display, &major, &minor)) {
+			set_error("eglInitialize failed");
+			return false;
+		}
+		LOGI("EGL %d.%d", major, minor);
+
+		const EGLint config_attribs[] = {
+		    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
+		    EGL_SURFACE_TYPE,    EGL_PBUFFER_BIT,
+		    EGL_RED_SIZE,        8,
+		    EGL_GREEN_SIZE,      8,
+		    EGL_BLUE_SIZE,       8,
+		    EGL_ALPHA_SIZE,      8,
+		    EGL_NONE,
+		};
+		EGLint config_count = 0;
+		if (!eglChooseConfig(egl_display, config_attribs, &egl_config, 1, &config_count) || config_count < 1 ||
+		    egl_config == nullptr) {
+			set_error("no EGLConfig supporting OpenGL ES 3");
+			return false;
+		}
+
+		const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+		egl_context = eglCreateContext(egl_display, egl_config, EGL_NO_CONTEXT, context_attribs);
+		if (egl_context == EGL_NO_CONTEXT) {
+			set_error("eglCreateContext failed");
+			return false;
+		}
+
+		const EGLint surface_attribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+		egl_surface = eglCreatePbufferSurface(egl_display, egl_config, surface_attribs);
+		if (egl_surface == EGL_NO_SURFACE) {
+			set_error("eglCreatePbufferSurface failed");
+			return false;
+		}
+		if (!eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
+			set_error("eglMakeCurrent failed");
+			return false;
+		}
+		LOGI("GLES %s", reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+		return true;
+	}
+
+	bool
+	init_source_texture(JNIEnv *env)
+	{
+		GLuint texture = 0;
+		glGenTextures(1, &texture);
+		if (texture == 0) {
+			set_error("glGenTextures failed for the virtual display source texture");
+			return false;
+		}
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+		// The SurfaceTexture has to be constructed on the thread that owns the
+		// GL context, otherwise it cannot attach to the new external texture.
+		// Java receives it through nativeSurfaceTexture() and wraps it in a
+		// Surface for the virtual display.
+		jclass st_class = env->FindClass("android/graphics/SurfaceTexture");
+		if (st_class == nullptr) {
+			env->ExceptionClear();
+			set_error("android.graphics.SurfaceTexture is unavailable");
+			return false;
+		}
+		jmethodID ctor = env->GetMethodID(st_class, "<init>", "(I)V");
+		if (ctor == nullptr) {
+			env->ExceptionClear();
+			set_error("SurfaceTexture(int) constructor is unavailable");
+			return false;
+		}
+		jobject local = env->NewObject(st_class, ctor, static_cast<jint>(texture));
+		if (local == nullptr || env->ExceptionCheck()) {
+			env->ExceptionClear();
+			set_error("could not create a SurfaceTexture for the source texture");
+			return false;
+		}
+		surface_texture = static_cast<jobject>(env->NewGlobalRef(local));
+		env->DeleteLocalRef(local);
+		env->DeleteLocalRef(st_class);
+		if (surface_texture == nullptr) {
+			set_error("could not keep a reference to the SurfaceTexture");
+			return false;
+		}
+
+		source_texture.store(texture);
+		attach_surface_texture(env);
+		return true;
+	}
+
+	bool
+	init_session()
+	{
+		XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR};
+		binding.display = egl_display;
+		binding.config = egl_config;
+		binding.context = egl_context;
+
+		XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO};
+		session_info.next = &binding;
+		session_info.systemId = system_id;
+		XrResult r = xrCreateSession(instance, &session_info, &session);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateSession -> ") + xr_result_name(r));
+			return false;
+		}
+
+		uint32_t space_count = 0;
+		std::vector<XrReferenceSpaceType> spaces;
+		if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(session, 0, &space_count, nullptr)) && space_count > 0) {
+			spaces.resize(space_count);
+			uint32_t written = 0;
+			if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(session, space_count, &written, spaces.data()))) {
+				spaces.resize(written);
+			} else {
+				spaces.clear();
+			}
+		}
+
+		auto supports = [&](XrReferenceSpaceType type) {
+			return std::find(spaces.begin(), spaces.end(), type) != spaces.end();
+		};
+
+		if (spaces.empty() || supports(XR_REFERENCE_SPACE_TYPE_LOCAL)) {
+			reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
+		} else if (supports(XR_REFERENCE_SPACE_TYPE_STAGE)) {
+			reference_space_type = XR_REFERENCE_SPACE_TYPE_STAGE;
+		} else {
+			reference_space_type = XR_REFERENCE_SPACE_TYPE_VIEW;
+		}
+		LOGI("using reference space type %d", static_cast<int>(reference_space_type));
+
+		XrReferenceSpaceCreateInfo space_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+		space_info.referenceSpaceType = reference_space_type;
+		space_info.poseInReferenceSpace.orientation.w = 1.0f;
+		r = xrCreateReferenceSpace(session, &space_info, &app_space);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateReferenceSpace -> ") + xr_result_name(r));
+			return false;
+		}
+
+		// A VIEW space tracks the head; recentering compares the two spaces.
+		XrReferenceSpaceCreateInfo view_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+		view_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+		view_info.poseInReferenceSpace.orientation.w = 1.0f;
+		r = xrCreateReferenceSpace(session, &view_info, &head_space);
+		if (XR_FAILED(r)) {
+			LOGE("xrCreateReferenceSpace(VIEW) -> %s", xr_result_name(r));
+			head_space = XR_NULL_HANDLE;
+		}
+		return true;
+	}
+
+	bool
+	init_swapchain()
+	{
+		uint32_t format_count = 0;
+		XrResult r = xrEnumerateSwapchainFormats(session, 0, &format_count, nullptr);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrEnumerateSwapchainFormats -> ") + xr_result_name(r));
+			return false;
+		}
+		std::vector<int64_t> formats(format_count);
+		if (format_count > 0) {
+			r = xrEnumerateSwapchainFormats(session, format_count, &format_count, formats.data());
+			if (XR_FAILED(r)) {
+				set_error(std::string("xrEnumerateSwapchainFormats(2) -> ") + xr_result_name(r));
+				return false;
+			}
+		}
+
+		int64_t chosen = 0;
+		for (int64_t f : formats) {
+			if (f == GL_SRGB8_ALPHA8) {
+				chosen = f;
+				break;
+			}
+		}
+		if (chosen == 0) {
+			for (int64_t f : formats) {
+				if (f == GL_RGBA8) {
+					chosen = f;
+					break;
+				}
+			}
+		}
+		if (chosen == 0) {
+			set_error("the runtime exposes no RGBA GLES swapchain format");
+			return false;
+		}
+
+		int width = requested_width.load();
+		int height = requested_height.load();
+		const int max_w = max_swapchain_width.load();
+		const int max_h = max_swapchain_height.load();
+		if (max_w > 0 && width > max_w) width = max_w;
+		if (max_h > 0 && height > max_h) height = max_h;
+
+		XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+		sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		sci.format = chosen;
+		sci.sampleCount = 1;
+		sci.width = static_cast<uint32_t>(width);
+		sci.height = static_cast<uint32_t>(height);
+		sci.faceCount = 1;
+		sci.arraySize = 1;
+		sci.mipCount = 1;
+		r = xrCreateSwapchain(session, &sci, &swapchain);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateSwapchain -> ") + xr_result_name(r));
+			return false;
+		}
+
+		uint32_t image_count = 0;
+		r = xrEnumerateSwapchainImages(swapchain, 0, &image_count, nullptr);
+		if (XR_FAILED(r) || image_count == 0 || image_count > kMaxSwapchainImages) {
+			set_error("unexpected swapchain image count");
+			return false;
+		}
+		std::vector<XrSwapchainImageOpenGLESKHR> images(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+		r = xrEnumerateSwapchainImages(swapchain, image_count, &image_count,
+		                               reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrEnumerateSwapchainImages -> ") + xr_result_name(r));
+			return false;
+		}
+		swapchain_textures.clear();
+		for (uint32_t i = 0; i < image_count; ++i) {
+			swapchain_textures.push_back(images[i].image);
+		}
+		swapchain_width.store(width);
+		swapchain_height.store(height);
+		LOGI("swapchain %dx%d format=0x%llx images=%u", width, height, static_cast<long long>(chosen),
+		     image_count);
+		return true;
+	}
+
+	bool
+	init_gl()
+	{
+		GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertexShader, "vertex shader");
+		if (vs == 0) {
+			return false;
+		}
+		GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragmentShader, "fragment shader");
+		if (fs == 0) {
+			glDeleteShader(vs);
+			return false;
+		}
+		program = glCreateProgram();
+		glAttachShader(program, vs);
+		glAttachShader(program, fs);
+		glBindAttribLocation(program, 0, "aPos");
+		glBindAttribLocation(program, 1, "aUv");
+		glLinkProgram(program);
+		glDeleteShader(vs);
+		glDeleteShader(fs);
+		GLint linked = 0;
+		glGetProgramiv(program, GL_LINK_STATUS, &linked);
+		if (!linked) {
+			char log[1024] = {};
+			glGetProgramInfoLog(program, sizeof(log) - 1, nullptr, log);
+			set_error(std::string("program link failed: ") + log);
+			return false;
+		}
+		uniform_texture = glGetUniformLocation(program, "uTex");
+		uniform_tex_matrix = glGetUniformLocation(program, "uTexMatrix");
+
+		glGenVertexArrays(1, &vao);
+		glBindVertexArray(vao);
+		glGenBuffers(1, &vbo);
+		glBindBuffer(GL_ARRAY_BUFFER, vbo);
+		const GLfloat quad[] = {
+		    -1.0f, -1.0f, 0.0f, 0.0f,
+		    1.0f,  -1.0f, 1.0f, 0.0f,
+		    -1.0f, 1.0f,  0.0f, 1.0f,
+		    1.0f,  1.0f,  1.0f, 1.0f,
+		};
+		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), nullptr);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+		                      reinterpret_cast<const void *>(2 * sizeof(GLfloat)));
+		glBindVertexArray(0);
+
+		glGenFramebuffers(1, &fbo);
+		return true;
+	}
+
+	void
+	render_loop(JNIEnv *env)
+	{
+		stats_start_ns.store(now_ns());
+		bool session_running = false;
+
+		while (running.load()) {
+			XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+			while (xrPollEvent(instance, &event) == XR_SUCCESS) {
+				if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+					auto *changed = reinterpret_cast<XrEventDataSessionStateChanged *>(&event);
+					session_state.store(changed->state);
+					LOGI("session state -> %s", session_state_name(changed->state));
+					handle_state(changed->state, session_running);
+				} else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+					LOGE("the runtime reported an instance loss");
+					running.store(false);
+				} else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+					LOGI("reference space change pending");
+				}
+				event = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
+			}
+
+			if (!session_running) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				continue;
+			}
+
+			XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
+			XrFrameState frame_state{XR_TYPE_FRAME_STATE};
+			XrResult r = xrWaitFrame(session, &wait_info, &frame_state);
+			if (XR_FAILED(r)) {
+				LOGE("xrWaitFrame -> %s", xr_result_name(r));
+				break;
+			}
+			XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
+			r = xrBeginFrame(session, &begin_info);
+			if (XR_FAILED(r)) {
+				LOGE("xrBeginFrame -> %s", xr_result_name(r));
+				break;
+			}
+
+			if (recenter_requested.exchange(false)) {
+				apply_recenter(frame_state.predictedDisplayTime);
+			}
+
+			bool rendered = false;
+			if (frame_state.shouldRender) {
+				rendered = render_frame(env);
+			}
+
+			XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+			const XrCompositionLayerBaseHeader *layers[1] = {nullptr};
+			XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
+			end_info.displayTime = frame_state.predictedDisplayTime;
+			end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+			end_info.layerCount = 0;
+			end_info.layers = layers;
+			if (rendered) {
+				build_quad_layer(quad);
+				layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&quad);
+				end_info.layerCount = 1;
+			}
+
+			r = xrEndFrame(session, &end_info);
+			if (XR_FAILED(r)) {
+				LOGE("xrEndFrame -> %s", xr_result_name(r));
+			} else if (rendered) {
+				frames_rendered.fetch_add(1);
+			}
+		}
+
+		if (session_running) {
+			xrEndSession(session);
+		}
+	}
+
+	void
+	handle_state(XrSessionState state, bool &session_running)
+	{
+		switch (state) {
+		case XR_SESSION_STATE_READY: {
+			XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
+			begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+			const XrResult r = xrBeginSession(session, &begin);
+			if (XR_SUCCEEDED(r)) {
+				session_running = true;
+				LOGI("session begun");
+			} else {
+				LOGE("xrBeginSession -> %s", xr_result_name(r));
+			}
+			break;
+		}
+		case XR_SESSION_STATE_STOPPING:
+			session_running = false;
+			xrEndSession(session);
+			LOGI("session ended");
+			break;
+		case XR_SESSION_STATE_EXITING:
+		case XR_SESSION_STATE_LOSS_PENDING:
+			session_running = false;
+			running.store(false);
+			break;
+		default:
+			break;
+		}
+	}
+
+	bool
+	render_frame(JNIEnv *env)
+	{
+		uint32_t image_index = 0;
+		XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+		if (XR_FAILED(xrAcquireSwapchainImage(swapchain, &acquire, &image_index))) {
+			return false;
+		}
+		XrSwapchainImageWaitInfo wait_image{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+		wait_image.timeout = XR_INFINITE_DURATION;
+		if (XR_FAILED(xrWaitSwapchainImage(swapchain, &wait_image))) {
+			release_swapchain_image();
+			return false;
+		}
+		if (image_index >= swapchain_textures.size()) {
+			release_swapchain_image();
+			return false;
+		}
+
+		float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+		const bool have_source = pull_source_frame(env, transform);
+
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+		                       swapchain_textures[image_index], 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			LOGE("the swapchain image is not framebuffer complete");
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			release_swapchain_image();
+			return false;
+		}
+
+		glViewport(0, 0, swapchain_width.load(), swapchain_height.load());
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+
+		if (have_source) {
+			glUseProgram(program);
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, source_texture.load());
+			glUniform1i(uniform_texture, 0);
+			glUniformMatrix4fv(uniform_tex_matrix, 1, GL_FALSE, transform);
+			glBindVertexArray(vao);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			glBindVertexArray(0);
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+		}
+
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glFinish();
+		release_swapchain_image();
+		return true;
+	}
+
+	void
+	release_swapchain_image()
+	{
+		XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+		xrReleaseSwapchainImage(swapchain, &release);
+	}
+
+	bool
+	pull_source_frame(JNIEnv *env, float out_transform[16])
+	{
+		std::lock_guard<std::mutex> lock(client_mutex);
+		if (bridge.object == nullptr || env == nullptr) {
+			return false;
+		}
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, source_texture.load());
+		env->CallVoidMethod(bridge.object, bridge.update_tex_image);
+		if (env->ExceptionCheck()) {
+			env->ExceptionClear();
+			return false;
+		}
+		jfloatArray arr = env->NewFloatArray(16);
+		if (arr == nullptr) {
+			return false;
+		}
+		bool ok = false;
+		env->CallVoidMethod(bridge.object, bridge.get_transform_matrix, arr);
+		if (!env->ExceptionCheck()) {
+			env->GetFloatArrayRegion(arr, 0, 16, out_transform);
+			ok = true;
+		} else {
+			env->ExceptionClear();
+		}
+		env->DeleteLocalRef(arr);
+		return ok;
+	}
+
+	/**
+	 * Re-centres the world-locked panel on the current gaze direction.
+	 *
+	 * Re-anchoring the app space at the head pose is the "recenter" behaviour a 3DoF
+	 * viewer is expected to provide: the panel keeps its distance and size, only its
+	 * placement relative to the wearer resets. Both the head position and its
+	 * orientation have to go into the new space, otherwise the panel can drift off to
+	 * one side after the wearer looks away and back.
+	 */
+	void
+	apply_recenter(XrTime display_time)
+	{
+		if (session == XR_NULL_HANDLE || head_space == XR_NULL_HANDLE || app_space == XR_NULL_HANDLE) {
+			return;
+		}
+		XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+		const XrResult r = xrLocateSpace(head_space, app_space, display_time, &location);
+		if (XR_FAILED(r) || (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0 ||
+		    (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0) {
+			LOGI("recenter skipped: the head pose is not valid yet");
+			return;
+		}
+
+		// head_in_app is the head pose expressed in the current app space. The new app
+		// space sits at the head, so its pose relative to the LOCAL space is
+		// app_in_local * head_in_app.
+		const XrPosef app_in_local = pose_multiply(app_space_in_local, location.pose);
+
+		XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+		info.referenceSpaceType = reference_space_type;
+		info.poseInReferenceSpace = app_in_local;
+
+		XrSpace next = XR_NULL_HANDLE;
+		if (XR_SUCCEEDED(xrCreateReferenceSpace(session, &info, &next))) {
+			if (app_space != XR_NULL_HANDLE) {
+				xrDestroySpace(app_space);
+			}
+			app_space = next;
+			app_space_in_local = app_in_local;
+			LOGI("recentered: pos=(%.2f,%.2f,%.2f)", app_in_local.position.x, app_in_local.position.y,
+			     app_in_local.position.z);
+		}
+	}
+
+	void
+	build_quad_layer(XrCompositionLayerQuad &quad) const
+	{
+		XrPosef pose{};
+		const float yaw = screen_yaw_deg.load() * 3.14159265358979f / 180.0f;
+		if (std::fabs(yaw) > 1e-4f) {
+			pose.orientation.y = std::sin(yaw * 0.5f);
+			pose.orientation.w = std::cos(yaw * 0.5f);
+		} else {
+			pose.orientation.w = 1.0f;
+		}
+		pose.position.z = -screen_distance_m.load();
+		// Drop the centre slightly below the eye line: reading comfort peaks when the
+		// top quarter of the panel sits at or just under eye height.
+		pose.position.y = kVerticalOffsetM;
+
+		quad.layerFlags = 0;
+		quad.space = app_space;
+		quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		quad.subImage.swapchain = swapchain;
+		quad.subImage.imageRect.offset = {0, 0};
+		quad.subImage.imageRect.extent = {swapchain_width.load(), swapchain_height.load()};
+		quad.pose = pose;
+		quad.size = {screen_width_m.load(), screen_height_m.load()};
+	}
+
+	void
+	teardown()
+	{
+		if (surface_texture != nullptr) {
+			JNIEnv *env = nullptr;
+			bool attached = false;
+			if (vm != nullptr &&
+			    vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+				if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+					attached = true;
+				}
+			}
+			if (env == nullptr && vm != nullptr) {
+				vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+			}
+			if (env != nullptr) {
+				env->DeleteGlobalRef(surface_texture);
+			}
+			surface_texture = nullptr;
+			if (attached) {
+				vm->DetachCurrentThread();
+			}
+		}
+		if (egl_display != EGL_NO_DISPLAY) {
+			eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
+		}
+		if (swapchain != XR_NULL_HANDLE) {
+			xrDestroySwapchain(swapchain);
+			swapchain = XR_NULL_HANDLE;
+		}
+		if (head_space != XR_NULL_HANDLE) {
+			xrDestroySpace(head_space);
+			head_space = XR_NULL_HANDLE;
+		}
+		if (app_space != XR_NULL_HANDLE) {
+			xrDestroySpace(app_space);
+			app_space = XR_NULL_HANDLE;
+		}
+		if (session != XR_NULL_HANDLE) {
+			xrDestroySession(session);
+			session = XR_NULL_HANDLE;
+		}
+		if (instance != XR_NULL_HANDLE) {
+			xrDestroyInstance(instance);
+			instance = XR_NULL_HANDLE;
+		}
+		if (program != 0) {
+			glDeleteProgram(program);
+			program = 0;
+		}
+		if (fbo != 0) {
+			glDeleteFramebuffers(1, &fbo);
+			fbo = 0;
+		}
+		if (vbo != 0) {
+			glDeleteBuffers(1, &vbo);
+			vbo = 0;
+		}
+		if (vao != 0) {
+			glDeleteVertexArrays(1, &vao);
+			vao = 0;
+		}
+		const GLuint tex = source_texture.exchange(0);
+		if (tex != 0) {
+			glDeleteTextures(1, &tex);
+		}
+		if (egl_display != EGL_NO_DISPLAY) {
+			eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+			if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl_display, egl_surface);
+			if (egl_context != EGL_NO_CONTEXT) eglDestroyContext(egl_display, egl_context);
+			eglTerminate(egl_display);
+		}
+		egl_surface = EGL_NO_SURFACE;
+		egl_context = EGL_NO_CONTEXT;
+		egl_display = EGL_NO_DISPLAY;
+	}
+
+	SurfaceTextureBridge bridge;
+	jobject surface_texture = nullptr;
+	std::thread thread;
+	std::atomic<bool> running{false};
+	std::atomic<bool> source_ready{false};
+	std::atomic<bool> startup_failed{false};
+	JavaVM *vm = nullptr;
+	jobject activity_ref = nullptr;
+
+	std::mutex source_mutex;
+	std::mutex client_mutex;
+	std::condition_variable source_cv;
+
+	std::atomic<GLuint> source_texture{0};
+	std::atomic<int> swapchain_width{1920};
+	std::atomic<int> swapchain_height{1080};
+	std::atomic<int> requested_width{1920};
+	std::atomic<int> requested_height{1080};
+	std::atomic<int> max_swapchain_width{0};
+	std::atomic<int> max_swapchain_height{0};
+	std::atomic<float> screen_aspect{16.0f / 9.0f};
+	std::atomic<float> screen_width_m{2.0f * 2.0f * 0.3443f};   // 2.0 m at 38 deg
+	std::atomic<float> screen_height_m{2.0f * 2.0f * 0.3443f / (16.0f / 9.0f)};
+	std::atomic<float> screen_distance_m{2.00f};
+	std::atomic<float> screen_fov_deg{38.0f};
+	std::atomic<float> screen_yaw_deg{0.0f};
+	std::atomic<bool> recenter_requested{false};
+
+	std::atomic<long long> frames_rendered{0};
+	std::atomic<int64_t> stats_start_ns{0};
+	std::atomic<XrSessionState> session_state{kSessionUnknown};
+
+	XrInstance instance = XR_NULL_HANDLE;
+	XrSystemId system_id = XR_NULL_SYSTEM_ID;
+	XrSession session = XR_NULL_HANDLE;
+	XrSpace app_space = XR_NULL_HANDLE;
+	XrSpace head_space = XR_NULL_HANDLE;
+	/** Pose of app_space inside the LOCAL reference space; identity until a recenter. */
+	XrPosef app_space_in_local = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+	XrSwapchain swapchain = XR_NULL_HANDLE;
+	XrReferenceSpaceType reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
+	std::vector<GLuint> swapchain_textures;
+	PFN_xrGetOpenGLESGraphicsRequirementsKHR fn_get_gles_requirements = nullptr;
+
+	EGLDisplay egl_display = EGL_NO_DISPLAY;
+	EGLConfig egl_config = nullptr;
+	EGLContext egl_context = EGL_NO_CONTEXT;
+	EGLSurface egl_surface = EGL_NO_SURFACE;
+
+	GLuint program = 0;
+	GLuint vao = 0;
+	GLuint vbo = 0;
+	GLuint fbo = 0;
+	GLint uniform_texture = -1;
+	GLint uniform_tex_matrix = -1;
+
+	// The reported size is only valid once init_swapchain ran.
+	std::atomic<bool> size_valid{false};
+};
+
+std::mutex g_client_mutex;
+std::unique_ptr<GlassesClient> g_client;
+
+GlassesClient *
+current_client()
+{
+	return g_client.get();
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+JNI_OnLoad(JavaVM *, void *)
+{
+	LOGI("JNI_OnLoad");
+	return JNI_VERSION_1_6;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeStart(JNIEnv *env, jclass, jobject activity, jint width,
+                                                    jint height)
+{
+	std::lock_guard<std::mutex> lock(g_client_mutex);
+	if (g_client != nullptr) {
+		set_error("an OpenXR glasses session is already running");
+		return 0;
+	}
+	auto client = std::make_unique<GlassesClient>();
+	client->set_requested_size(width, height);
+	if (!client->start(env, activity)) {
+		client->stop();
+		return 0;
+	}
+	g_client = std::move(client);
+	return 1;
+}
+
+JNIEXPORT void JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeStop(JNIEnv *, jclass, jlong)
+{
+	std::unique_ptr<GlassesClient> client;
+	{
+		std::lock_guard<std::mutex> lock(g_client_mutex);
+		client = std::move(g_client);
+	}
+	if (client != nullptr) {
+		client->stop();
+	}
+}
+
+JNIEXPORT jint JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeSourceTexture(JNIEnv *, jclass, jlong)
+{
+	GlassesClient *client = current_client();
+	return client == nullptr ? 0 : static_cast<jint>(client->source_texture_id());
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeSurfaceTexture(JNIEnv *env, jclass, jlong)
+{
+	GlassesClient *client = current_client();
+	if (client == nullptr || client->surface_texture == nullptr) {
+		return nullptr;
+	}
+	return env->NewLocalRef(client->surface_texture);
+}
+
+JNIEXPORT void JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeSetScreen(JNIEnv *, jclass, jlong, jfloat aspect_ratio,
+                                                        jfloat distance_m, jfloat horizontal_fov_deg,
+                                                        jfloat yaw_deg)
+{
+	GlassesClient *client = current_client();
+	if (client != nullptr) {
+		client->set_screen(aspect_ratio, distance_m, horizontal_fov_deg, yaw_deg);
+	}
+}
+
+JNIEXPORT void JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeRecenter(JNIEnv *, jclass, jlong)
+{
+	GlassesClient *client = current_client();
+	if (client != nullptr) {
+		client->request_recenter();
+	}
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeScreenGeometry(JNIEnv *env, jclass, jlong)
+{
+	jfloatArray out = env->NewFloatArray(4);
+	if (out == nullptr) {
+		return nullptr;
+	}
+	jfloat values[4] = {0f, 0f, 0f, 0f};
+	GlassesClient *client = current_client();
+	if (client != nullptr) {
+		client->screen_geometry(values);
+	}
+	env->SetFloatArrayRegion(out, 0, 4, values);
+	return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeStats(JNIEnv *env, jclass, jlong)
+{
+	GlassesClient *client = current_client();
+	const std::string text = client == nullptr ? std::string("state=STOPPED") : client->stats();
+	return env->NewStringUTF(text.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeLastError(JNIEnv *env, jclass)
+{
+	return env->NewStringUTF(get_error().c_str());
+}
+
+} // extern "C"

@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Glasses mode talks to the HUAWEI VR Glass CV10 PCUI port for panel power-on. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
     <queries>
         <package android:name="com.armyja.boxscreenstatusbarhook" />
         <intent>
@@ -26,6 +29,9 @@
         <intent><action android:name="com.fede.launcher.THEME" /></intent>
         <intent><action android:name="com.atom.launcher.THEME" /></intent>
         <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="org.cv10.monado.out_of_process" />
+        <package android:name="org.cv10.monado.out_of_process.launcher_preview" />
+        <package android:name="org.khronos.openxr.runtime_broker" />
     </queries>
 
     <application

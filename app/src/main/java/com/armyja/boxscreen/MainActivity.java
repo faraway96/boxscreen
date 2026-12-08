@@ -1588,6 +1588,11 @@ public final class MainActivity extends Activity {
     }
 
     private void createVirtualDisplay() {
+        if (glassesMode) {
+            // Glasses mode has no output View; the display belongs to the OpenXR client.
+            startGlassesVirtualDisplay();
+            return;
+        }
         View view = outputSurface;
         if (displayService == null || !isOutputAvailable(view)) return;
         int width = portraitMode ? baseHeight : baseWidth;
@@ -8189,7 +8194,10 @@ public final class MainActivity extends Activity {
         if (captureBlockedDisplay != needsCaptureBlocked) {
             pendingLaunchPackage = packageName;
             pendingLaunchActivity = activityName;
-            if (outputSurface == null || !isOutputAvailable(outputSurface)) {
+            // In glasses mode there is no output View at all: the virtual display
+            // renders straight into the OpenXR source surface. Checking
+            // outputSurface here would block every launch.
+            if (!glassesMode && (outputSurface == null || !isOutputAvailable(outputSurface))) {
                 status("外接屏画面尚未准备好，无法切换虚拟屏");
                 return;
             }
@@ -8197,7 +8205,11 @@ public final class MainActivity extends Activity {
                 if (mousePointerView != null) mousePointerView.cancelTouchGesture();
                 displayService.releaseDisplay();
                 virtualDisplayId = -1;
-                createVirtualDisplay();
+                if (glassesMode) {
+                    startGlassesVirtualDisplay();
+                } else {
+                    createVirtualDisplay();
+                }
             } catch (RemoteException | RuntimeException e) {
                 Log.e(TAG, "switch virtual display failed", e);
                 status("切换虚拟屏失败：" + e.getMessage());

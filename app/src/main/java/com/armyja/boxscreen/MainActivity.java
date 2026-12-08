@@ -818,6 +818,9 @@ public final class MainActivity extends Activity {
                 || (savedPortraitDensity >= 140 && savedPortraitDensity <= 600);
         showRoleScreen();
         updateGlassesButton();
+        // The headset is often already attached when the app starts, so no display
+        // callback will fire for it. Reconcile once on start as well.
+        rootLayout.post(this::syncGlassesModeWithConnection);
         if (glassesMode) {
             // Re-arm the OpenXR session for a previous run. Deferred so the UI is
             // ready before the Shizuku round trip and the 30 s session timeout.

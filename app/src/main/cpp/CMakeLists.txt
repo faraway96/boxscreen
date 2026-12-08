@@ -28,3 +28,10 @@ target_link_libraries(boxscreen_xr
         GLESv3
         android
         log)
+
+# Android 15+ devices can run with 16 KB memory pages, and the platform refuses to
+# load a library whose LOAD segments are only 4 KB aligned. Without this the system
+# shows an "app is not 16 KB compatible" dialog and the OpenXR client fails to load.
+target_link_options(boxscreen_xr PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,-z,common-page-size=16384")

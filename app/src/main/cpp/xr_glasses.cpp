@@ -578,6 +578,9 @@ public:
 	}
 
 	jobject surface_texture_ref() const { return surface_texture; }
+	jobject carrier_surface_texture_ref() const { return carrier_surface_texture; }
+	bool init_carrier_public(JNIEnv *env) { return init_carrier(env); }
+	void set_carrier_visible(bool visible) { carrier_visible.store(visible); }
 	GLuint source_texture_id() const { return source_texture.load(); }
 	int swapchain_width_px() const { return eye_width[0].load(); }
 	int swapchain_height_px() const { return eye_height[0].load(); }
@@ -890,6 +893,121 @@ private:
 		return true;
 	}
 
+	/**
+	 * Creates the second SurfaceTexture used for the BoxScreen desktop overlay.
+	 *
+	 * <p>Called lazily from Java the first time the desktop is shown, so a session
+	 * that only renders an app never allocates it.
+	 */
+	bool
+	init_carrier(JNIEnv *env)
+	{
+		if (carrier_surface_texture != nullptr) {
+			return true;
+		}
+		GLuint texture = 0;
+		glGenTextures(1, &texture);
+		if (texture == 0) {
+			set_error("could not create the desktop overlay texture");
+			return false;
+		}
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+		jclass st_class = env->FindClass("android/graphics/SurfaceTexture");
+		if (st_class == nullptr) {
+			env->ExceptionClear();
+			glDeleteTextures(1, &texture);
+			set_error("android.graphics.SurfaceTexture is unavailable for the overlay");
+			return false;
+		}
+		jmethodID ctor = env->GetMethodID(st_class, "<init>", "(I)V");
+		if (ctor == nullptr) {
+			env->ExceptionClear();
+			glDeleteTextures(1, &texture);
+			set_error("SurfaceTexture(int) constructor is unavailable for the overlay");
+			return false;
+		}
+		jobject local = env->NewObject(st_class, ctor, static_cast<jint>(texture));
+		if (local == nullptr || env->ExceptionCheck()) {
+			env->ExceptionClear();
+			glDeleteTextures(1, &texture);
+			set_error("could not create the overlay SurfaceTexture");
+			return false;
+		}
+		carrier_surface_texture = static_cast<jobject>(env->NewGlobalRef(local));
+		env->DeleteLocalRef(local);
+		env->DeleteLocalRef(st_class);
+		if (carrier_surface_texture == nullptr) {
+			glDeleteTextures(1, &texture);
+			set_error("could not keep a reference to the overlay SurfaceTexture");
+			return false;
+		}
+		carrier_texture.store(texture);
+		LOGI("desktop overlay texture ready");
+		return init_carrier_swapchain();
+	}
+
+	/** Swapchain the desktop overlay is copied into before it is submitted as a layer. */
+	bool
+	init_carrier_swapchain()
+	{
+		if (carrier_swapchain != XR_NULL_HANDLE) {
+			return true;
+		}
+		int width = eye_width[0].load();
+		int height = eye_height[0].load();
+		if (width <= 0 || height <= 0) {
+			width = requested_width.load();
+			height = requested_height.load();
+		}
+		const int max_w = max_swapchain_width.load();
+		const int max_h = max_swapchain_height.load();
+		if (max_w > 0 && width > max_w) width = max_w;
+		if (max_h > 0 && height > max_h) height = max_h;
+
+		XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+		sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		sci.format = swapchain_format;
+		sci.sampleCount = 1;
+		sci.width = static_cast<uint32_t>(width);
+		sci.height = static_cast<uint32_t>(height);
+		sci.faceCount = 1;
+		sci.arraySize = 1;
+		sci.mipCount = 1;
+		const XrResult r = xrCreateSwapchain(session, &sci, &carrier_swapchain);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateSwapchain(carrier) -> ") + describe_result(r));
+			return false;
+		}
+		uint32_t image_count = 0;
+		if (XR_FAILED(xrEnumerateSwapchainImages(carrier_swapchain, 0, &image_count, nullptr)) ||
+		    image_count == 0 || image_count > kMaxSwapchainImages) {
+			set_error("unexpected carrier swapchain image count");
+			return false;
+		}
+		std::vector<XrSwapchainImageOpenGLESKHR> images(image_count,
+		                                               {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+		if (XR_FAILED(xrEnumerateSwapchainImages(
+		        carrier_swapchain, image_count, &image_count,
+		        reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data())))) {
+			set_error("could not enumerate the carrier swapchain images");
+			return false;
+		}
+		carrier_images.clear();
+		for (uint32_t i = 0; i < image_count; ++i) {
+			carrier_images.push_back(images[i].image);
+		}
+		carrier_width.store(width);
+		carrier_height.store(height);
+		LOGI("desktop overlay swapchain %dx%d images=%u", width, height, image_count);
+		return true;
+	}
+
 	bool
 	init_session()
 	{
@@ -1037,6 +1155,7 @@ private:
 		// quad path shared one 1920x1080 buffer between both eyes, which left each
 		// eye with roughly 960 px of horizontal content against a 1600 px panel:
 		// the whole image was downsampled and text never resolved.
+		swapchain_format = chosen;
 		for (int eye = 0; eye < 2; ++eye) {
 			XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
 			sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
@@ -1205,7 +1324,10 @@ private:
 				                        rendered_eye_index);
 			}
 
-			const XrCompositionLayerBaseHeader *layers[1] = {nullptr};
+			// The desktop overlay rides on top of the app layer. It is a quad in the
+			// same app space as the projection panel, so it follows head motion with it.
+			XrCompositionLayerQuad carrier_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+			const XrCompositionLayerBaseHeader *layers[2] = {nullptr, nullptr};
 			XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
 			end_info.displayTime = frame_state.predictedDisplayTime;
 			end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -1214,6 +1336,11 @@ private:
 			if (rendered) {
 				layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&projection);
 				end_info.layerCount = 1;
+				if (carrier_visible.load() && carrier_texture.load() != 0) {
+					build_carrier_quad(carrier_quad);
+					layers[1] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&carrier_quad);
+					end_info.layerCount = 2;
+				}
 			}
 
 			r = xrEndFrame(session, &end_info);
@@ -1305,6 +1432,13 @@ private:
 			projection_views[eye].subImage.imageRect.extent = {eye_width[eye].load(),
 			                                                  eye_height[eye].load()};
 			projection_views[eye].subImage.imageArrayIndex = 0;
+		}
+
+		// Copy the desktop into its own swapchain. The overlay layer needs a real
+		// swapchain image; an external OES texture cannot be attached to a layer
+		// directly, so this blit is the price of compositing the desktop.
+		if (carrier_visible.load() && carrier_texture.load() != 0 && carrier_swapchain != XR_NULL_HANDLE) {
+			draw_carrier(env);
 		}
 
 		// Both eyes must be released before xrEndFrame: the runtime samples the
@@ -1520,9 +1654,146 @@ private:
 		}
 	}
 
+	/**
+	 * Blits the desktop external texture into the overlay swapchain.
+	 *
+	 * <p>Uses the same shader as the eye pass but an identity MVP, so the overlay
+	 * fills its target exactly. The transform matrix from SurfaceTexture is applied
+	 * by the vertex shader, which keeps the desktop upright regardless of how the
+	 * producer wrote it.
+	 */
+	void
+	draw_carrier(JNIEnv *env)
+	{
+		uint32_t image_index = 0;
+		const XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+		if (XR_FAILED(xrAcquireSwapchainImage(carrier_swapchain, &acquire, &image_index))) {
+			return;
+		}
+		XrSwapchainImageWaitInfo wait_image{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+		wait_image.timeout = XR_INFINITE_DURATION;
+		if (XR_FAILED(xrWaitSwapchainImage(carrier_swapchain, &wait_image))) {
+			const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+			xrReleaseSwapchainImage(carrier_swapchain, &release);
+			return;
+		}
+		if (image_index >= carrier_images.size()) {
+			const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+			xrReleaseSwapchainImage(carrier_swapchain, &release);
+			return;
+		}
+
+		float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+		pull_carrier_frame(env, transform);
+
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+		                       carrier_images[image_index], 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+			glViewport(0, 0, carrier_width.load(), carrier_height.load());
+			glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+
+			const Mat4 mvp = Mat4::identity();
+			glUseProgram(program);
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, carrier_texture.load());
+			glUniform1i(uniform_texture, 0);
+			glUniformMatrix4fv(uniform_tex_matrix, 1, GL_FALSE, transform);
+			glUniformMatrix4fv(uniform_mvp, 1, GL_FALSE, mvp.m);
+			glBindVertexArray(vao);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			glBindVertexArray(0);
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glFlush();
+
+		const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+		xrReleaseSwapchainImage(carrier_swapchain, &release);
+	}
+
+	/** Updates the desktop SurfaceTexture and reads back its stream transform. */
+	void
+	pull_carrier_frame(JNIEnv *env, float out_transform[16])
+	{
+		if (carrier_surface_texture == nullptr || env == nullptr) {
+			return;
+		}
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, carrier_texture.load());
+		env->CallVoidMethod(carrier_surface_texture, bridge.update_tex_image);
+		if (env->ExceptionCheck()) {
+			env->ExceptionClear();
+			return;
+		}
+		jfloatArray arr = env->NewFloatArray(16);
+		if (arr == nullptr) {
+			return;
+		}
+		env->CallVoidMethod(carrier_surface_texture, bridge.get_transform_matrix, arr);
+		if (!env->ExceptionCheck()) {
+			env->GetFloatArrayRegion(arr, 0, 16, out_transform);
+		} else {
+			env->ExceptionClear();
+		}
+		env->DeleteLocalRef(arr);
+	}
+
+	/**
+	 * Quad layer for the BoxScreen desktop overlay.
+	 *
+	 * <p>It is drawn slightly in front of the panel and lifted by the same vertical
+	 * offset, so the two layers stay coplanar from the wearer's point of view and the
+	 * pointer lines up with the app it points at.
+	 */
+	void
+	build_carrier_quad(XrCompositionLayerQuad &quad) const
+	{
+		XrPosef pose{};
+		pose.orientation.w = 1.0f;
+		// Slightly nearer than the panel so the desktop and its pointer win the depth
+		// comparison without a visible parallax gap.
+		pose.position.z = -screen_distance_m.load() + kCarrierOffsetM;
+		pose.position.y = kVerticalOffsetM;
+
+		quad.layerFlags = 0;
+		quad.space = app_space;
+		quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		quad.subImage.swapchain = carrier_swapchain;
+		quad.subImage.imageRect.offset = {0, 0};
+		quad.subImage.imageRect.extent = {carrier_width.load(), carrier_height.load()};
+		quad.subImage.imageArrayIndex = 0;
+		quad.pose = pose;
+		quad.size = {screen_width_m.load(), screen_height_m.load()};
+	}
+
 	void
 	teardown()
 	{
+		if (carrier_surface_texture != nullptr) {
+			JNIEnv *env = nullptr;
+			bool attached = false;
+			if (vm != nullptr &&
+			    vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+				if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+					attached = true;
+				}
+			}
+			if (env == nullptr && vm != nullptr) {
+				vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+			}
+			if (env != nullptr) {
+				env->DeleteGlobalRef(carrier_surface_texture);
+			}
+			carrier_surface_texture = nullptr;
+			if (attached) {
+				vm->DetachCurrentThread();
+			}
+		}
+		if (carrier_texture.load() != 0) {
+			GLuint texture = carrier_texture.exchange(0);
+			glDeleteTextures(1, &texture);
+		}
 		if (surface_texture != nullptr) {
 			JNIEnv *env = nullptr;
 			bool attached = false;
@@ -1545,6 +1816,10 @@ private:
 		}
 		if (egl_display != EGL_NO_DISPLAY) {
 			eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
+		}
+		if (carrier_swapchain != XR_NULL_HANDLE) {
+			xrDestroySwapchain(carrier_swapchain);
+			carrier_swapchain = XR_NULL_HANDLE;
 		}
 		for (int eye = 0; eye < 2; ++eye) {
 			if (eye_swapchain[eye] != XR_NULL_HANDLE) {
@@ -1601,6 +1876,7 @@ private:
 
 	SurfaceTextureBridge bridge;
 	jobject surface_texture = nullptr;
+	jobject carrier_surface_texture = nullptr;
 	std::thread thread;
 	std::atomic<bool> running{false};
 	std::atomic<bool> source_ready{false};
@@ -1613,6 +1889,11 @@ private:
 	std::condition_variable source_cv;
 
 	std::atomic<GLuint> source_texture{0};
+	std::atomic<GLuint> carrier_texture{0};
+	std::atomic<bool> carrier_visible{false};
+	std::atomic<int> carrier_width{0};
+	std::atomic<int> carrier_height{0};
+	int64_t swapchain_format = 0;
 	/** Per-eye render target size; the runtime recommends these from the panel. */
 	std::atomic<int> eye_width[2] = {{0}, {0}};
 	std::atomic<int> eye_height[2] = {{0}, {0}};
@@ -1632,6 +1913,8 @@ private:
 	// narrow range keeps depth precision high without clipping the screen.
 	static constexpr float kNearZ = 0.05f;
 	static constexpr float kFarZ = 100.0f;
+	/** How far in front of the panel the desktop overlay sits, in metres. */
+	static constexpr float kCarrierOffsetM = 0.01f;
 
 	std::atomic<long long> frames_rendered{0};
 	std::atomic<int64_t> stats_start_ns{0};
@@ -1645,6 +1928,8 @@ private:
 	/** Pose of app_space inside the LOCAL reference space; identity until a recenter. */
 	XrPosef app_space_in_local = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 	XrSwapchain eye_swapchain[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+	XrSwapchain carrier_swapchain = XR_NULL_HANDLE;
+	std::vector<GLuint> carrier_images;
 	XrReferenceSpaceType reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
 	std::vector<GLuint> eye_textures[2];
 	PFN_xrGetOpenGLESGraphicsRequirementsKHR fn_get_gles_requirements = nullptr;
@@ -1731,6 +2016,25 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeSurfaceTexture(JNIEnv *env, jclass
 	GlassesClient *client = current_client();
 	jobject texture = client == nullptr ? nullptr : client->surface_texture_ref();
 	return texture == nullptr ? nullptr : env->NewLocalRef(texture);
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeCarrierSurfaceTexture(JNIEnv *env, jclass, jlong)
+{
+	GlassesClient *client = current_client();
+	if (client == nullptr) return nullptr;
+	if (!client->init_carrier_public(env)) return nullptr;
+	jobject texture = client->carrier_surface_texture_ref();
+	return texture == nullptr ? nullptr : env->NewLocalRef(texture);
+}
+
+JNIEXPORT void JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativeSetCarrierVisible(JNIEnv *, jclass, jlong, jboolean visible)
+{
+	GlassesClient *client = current_client();
+	if (client != nullptr) {
+		client->set_carrier_visible(visible == JNI_TRUE);
+	}
 }
 
 JNIEXPORT void JNICALL

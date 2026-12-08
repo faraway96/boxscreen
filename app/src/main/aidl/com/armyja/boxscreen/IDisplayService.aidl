@@ -9,6 +9,8 @@ interface IDisplayService {
     void setDisplaySurface(in Surface surface);
     void resizeDisplay(int width, int height, int densityDpi);
     void resizeDisplaySize(int width, int height, int densityDpi);
+    int createSecondDisplay(String name, int width, int height, int densityDpi, in Surface surface, boolean nativeStatusBar);
+    void releaseSecondDisplay();
     void releaseDisplay();
     void launchActivity(String packageName, String className);
     void launchViewOnVirtualDisplay(String packageName, String className, String uri, String mimeType);

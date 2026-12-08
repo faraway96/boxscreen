@@ -48,6 +48,15 @@ public final class PrivilegedDisplayService extends IDisplayService.Stub {
 
     private final Context baseContext;
     private VirtualDisplay virtualDisplay;
+    /**
+     * Second display that carries the BoxScreen desktop while glasses mode is on.
+     *
+     * <p>The main virtual display belongs to the running app and reaches the glasses
+     * through OpenXR. The desktop needs its own display because a Presentation cannot
+     * be placed on the CV10 panels directly: OpenXR owns their output.
+     */
+    private VirtualDisplay secondDisplay;
+    private Surface secondSurface;
     private SplitSession splitSession;
     private static final int SPLIT_STACK_ENTRY = -1;
     private final ArrayList<Integer> displayStack = new ArrayList<>();
@@ -387,6 +396,49 @@ public final class PrivilegedDisplayService extends IDisplayService.Stub {
         }
         Log.i("BoxScreenService", (surface == null ? "detached" : "attached")
                 + " output surface display=" + displayId);
+    }
+
+    @Override
+    public synchronized int createSecondDisplay(String name, int width, int height, int densityDpi,
+            Surface surface, boolean nativeStatusBar) {
+        if (width < 1 || height < 1 || densityDpi < 1 || surface == null || !surface.isValid()) {
+            throw new IllegalArgumentException("Invalid second display dimensions or surface");
+        }
+        releaseSecondDisplay();
+        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                | (1 << 10); // VIRTUAL_DISPLAY_FLAG_TRUSTED
+        if (nativeStatusBar) flags |= 1 << 9; // VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
+        try {
+            secondSurface = surface;
+            secondDisplay = createShellDisplayManager().createVirtualDisplay(name, width, height,
+                    densityDpi, secondSurface, flags);
+            if (secondDisplay == null || secondDisplay.getDisplay() == null) {
+                throw new IllegalStateException("Android did not create the second display");
+            }
+            Log.i("BoxScreenService", "second display created id="
+                    + secondDisplay.getDisplay().getDisplayId());
+            return secondDisplay.getDisplay().getDisplayId();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.e("BoxScreenService", "failed to create the second display", e);
+            releaseSecondDisplay();
+            throw new IllegalStateException("Cannot create the second display: "
+                    + describeFailure(e), e);
+        }
+    }
+
+    @Override
+    public synchronized void releaseSecondDisplay() {
+        if (secondDisplay != null) {
+            try {
+                secondDisplay.release();
+            } catch (RuntimeException e) {
+                Log.w("BoxScreenService", "releasing the second display failed", e);
+            }
+            secondDisplay = null;
+        }
+        secondSurface = null;
     }
 
     @Override

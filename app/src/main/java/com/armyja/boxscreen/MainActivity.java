@@ -599,6 +599,21 @@ public final class MainActivity extends Activity {
     private boolean glassesStarting;
     /** Display the normal Presentation was on before glasses mode started, or -1. */
     private int externalDisplayBeforeGlasses = -1;
+    /**
+     * A second virtual display that hosts the BoxScreen desktop (the same
+     * Presentation the external-display path builds) while glasses mode is on.
+     *
+     * <p>The CV10 panels are a real Android display, but OpenXR owns their output,
+     * so the desktop cannot be presented on them directly. Instead the desktop is
+     * composed into this carrier display, whose surface the OpenXR client already
+     * samples. Without it glasses mode showed an empty virtual screen: the user had
+     * no app list, no status bar and therefore no way to start anything.
+     */
+    private int glassesCarrierDisplayId = -1;
+    /** Automatic enter/leave on hotplug; cleared when the wearer turns glasses off. */
+    private boolean glassesAutoEnter = true;
+    private Presentation glassesCarrierPresentation;
+    private View glassesCarrierView;
     private final OpenXrGlasses glasses = OpenXrGlasses.get();
     private boolean mouseBound;
     private String boundMouseDescriptor;
@@ -682,6 +697,7 @@ public final class MainActivity extends Activity {
             externalDisplay = findExternalDisplay();
             if (monitorView != null) updateMonitorLabel();
             if (reconnectOutputAfterDisplayChange) scheduleExternalDisplayRecovery(0);
+            syncGlassesModeWithConnection();
         }
         @Override public void onDisplayRemoved(int displayId) {
             if (displayId == (externalDisplay == null ? -1 : externalDisplay.getDisplayId())) {
@@ -689,6 +705,7 @@ public final class MainActivity extends Activity {
             }
             externalDisplay = findExternalDisplay();
             if (monitorView != null) updateMonitorLabel();
+            syncGlassesModeWithConnection();
         }
         @Override public void onDisplayChanged(int displayId) {
             externalDisplay = findExternalDisplay();
@@ -2183,6 +2200,9 @@ public final class MainActivity extends Activity {
     // ---------------------------------------------------------------------
 
     private void setGlassesMode(boolean enabled) {
+        // A manual toggle records the wearer's intent: turning glasses mode off while
+        // the headset is still plugged in must not be undone by the hotplug watcher.
+        glassesAutoEnter = enabled || !cv10Connected();
         if (glassesStarting) return;
         if (glassesMode == enabled) return;
         if (enabled) {
@@ -2451,6 +2471,10 @@ public final class MainActivity extends Activity {
                     densityDpi, surface, captureBlockedDisplay, false);
             updateMouseRouteButton();
             status("虚拟屏已创建到眼镜画面，display ID=" + virtualDisplayId);
+            // Give the wearer the BoxScreen desktop inside the glasses. Without it the
+            // virtual screen starts empty and there is no way to pick an app from
+            // inside the headset.
+            ensureGlassesCarrier();
             launchPendingApp();
         } catch (RemoteException | RuntimeException e) {
             Log.e(TAG, "creating the glasses virtual display failed", e);
@@ -2459,7 +2483,153 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** True when the CV10 panels are attached as an Android display. */
+    private boolean cv10Connected() {
+        if (displayManager == null) return false;
+        for (Display display : displayManager.getDisplays()) {
+            if (display == null || !display.isValid()) continue;
+            if (isCv10Display(display)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * True for the CV10 panels.
+     *
+     * <p>Matched by the display name the runtime reports, which is the only CV10
+     * identity exposed through the public SDK. Built-in panels are excluded first so a
+     * foldable cover screen can never be mistaken for the glasses.
+     */
+    private boolean isCv10Display(Display display) {
+        if (display == null) return false;
+        if (display.getDisplayId() == Display.DEFAULT_DISPLAY) return false;
+        if (isBuiltInPanel(display)) return false;
+        String name = display.getName();
+        return name != null && name.trim().toUpperCase(java.util.Locale.ROOT).contains("HUAWEIAV");
+    }
+
+    /**
+     * Keeps glasses mode in step with the headset.
+     *
+     * <p>Plugging the CV10 in turns glasses mode on and unplugging it turns the mode
+     * off, so the wearer never has to reach for the phone. The preference is only
+     * consulted for the automatic switch when the user has not opted out through the
+     * glasses button.
+     */
+    private void syncGlassesModeWithConnection() {
+        if (glassesStarting) return;
+        boolean connected = cv10Connected();
+        if (connected && !glassesMode && glassesAutoEnter) {
+            Log.i(TAG, "CV10 connected, enabling glasses mode");
+            setGlassesMode(true);
+        } else if (!connected && glassesMode) {
+            Log.i(TAG, "CV10 disconnected, leaving glasses mode");
+            glassesMode = false;
+            try { glasses.stop(); } catch (RuntimeException ignored) { }
+            stopGlassesVirtualDisplay();
+            detachGlassesTrackpad();
+            restoreExternalDisplayIfAny();
+            updateGlassesButton();
+            status("眼镜已断开");
+        }
+    }
+
+    /**
+     * Shows the BoxScreen desktop inside the glasses.
+     *
+     * <p>Glasses mode routes every pixel through the OpenXR client, so the normal
+     * {@link Presentation} on a physical display has nowhere to go. A carrier virtual
+     * display fixes that: Android composes the desktop into it, and its output surface
+     * is a second OpenXR layer on top of the app virtual screen. Everything the
+     * external-display path already provides - app grid, self-drawn status bar, quick
+     * panel, pointer - then works unchanged inside the headset.
+     *
+     * <p>The carrier is skipped while a real app occupies the glasses virtual screen,
+     * because the desktop would cover it.
+     */
+    private void ensureGlassesCarrier() {
+        if (!glassesMode || displayService == null || virtualDisplayId < 0) return;
+        if (glassesCarrierPresentation != null) return;
+        if (appOccupiesGlassesScreen()) {
+            Log.i(TAG, "glasses carrier skipped: an app owns the glasses screen");
+            return;
+        }
+        int width = portraitMode ? baseHeight : baseWidth;
+        int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) {
+            width = GLASSES_DEFAULT_WIDTH;
+            height = GLASSES_DEFAULT_HEIGHT;
+        }
+        Surface carrierSurface = glasses.carrierSurface();
+        if (carrierSurface == null || !carrierSurface.isValid()) {
+            Log.w(TAG, "glasses carrier skipped: the OpenXR client exposes no overlay surface");
+            return;
+        }
+        try {
+            glassesCarrierDisplayId = displayService.createSecondDisplay("BoxScreen Glasses UI",
+                    width, height, densityDpi, carrierSurface, false);
+            Log.i(TAG, "glasses carrier display=" + glassesCarrierDisplayId);
+            Display carrier = displayManager == null ? null
+                    : displayManager.getDisplay(glassesCarrierDisplayId);
+            if (carrier == null) {
+                status("眼镜桌面承载屏创建失败");
+                return;
+            }
+            Presentation carrierPresentation = new Presentation(this, carrier);
+            carrierPresentation.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    | WindowManager.LayoutParams.FLAG_FULLSCREEN
+                    | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            FrameLayout frame = new FrameLayout(this);
+            frame.setBackgroundColor(0xff000000);
+            glassesCarrierView = newOutputView();
+            frame.addView(glassesCarrierView);
+            MousePointerView pointer = new MousePointerView(this);
+            frame.addView(pointer, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            mousePointerView = pointer;
+            carrierPresentation.setContentView(frame);
+            carrierPresentation.show();
+            glassesCarrierPresentation = carrierPresentation;
+            glasses.setCarrierVisible(true);
+            updateOutputLayout();
+            Log.i(TAG, "glasses carrier desktop shown " + width + "x" + height);
+        } catch (RemoteException | RuntimeException e) {
+            Log.e(TAG, "glasses carrier desktop failed", e);
+            releaseGlassesCarrier();
+            status("眼镜桌面不可用：" + e.getMessage());
+        }
+    }
+
+    /** True when a package (not the BoxScreen desktop) is running on the glasses screen. */
+    private boolean appOccupiesGlassesScreen() {
+        if (virtualDisplayId < 0 || displayService == null) return false;
+        try {
+            String owner = displayService.getVirtualDisplayForegroundPackage();
+            return owner != null && !owner.isEmpty() && !getPackageName().equals(owner);
+        } catch (RemoteException | RuntimeException e) {
+            Log.w(TAG, "could not read the glasses foreground package", e);
+            return false;
+        }
+    }
+
+    private void releaseGlassesCarrier() {
+        try { glasses.setCarrierVisible(false); } catch (RuntimeException ignored) { }
+        if (glassesCarrierPresentation != null) {
+            try { glassesCarrierPresentation.dismiss(); } catch (RuntimeException ignored) { }
+            glassesCarrierPresentation = null;
+        }
+        if (glassesCarrierView != null) {
+            releaseBufferedOutput(glassesCarrierView);
+            glassesCarrierView = null;
+        }
+        if (glassesCarrierDisplayId >= 0 && displayService != null) {
+            try { displayService.releaseSecondDisplay(); } catch (RemoteException ignored) { }
+            glassesCarrierDisplayId = -1;
+        }
+    }
+
     private void stopGlassesVirtualDisplay() {
+        releaseGlassesCarrier();
         if (displayService != null && virtualDisplayId >= 0) {
             try { displayService.releaseDisplay(); } catch (RemoteException ignored) { }
         }

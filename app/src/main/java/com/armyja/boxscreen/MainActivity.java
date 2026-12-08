@@ -597,6 +597,8 @@ public final class MainActivity extends Activity {
      */
     private boolean glassesMode;
     private boolean glassesStarting;
+    /** Display the normal Presentation was on before glasses mode started, or -1. */
+    private int externalDisplayBeforeGlasses = -1;
     private final OpenXrGlasses glasses = OpenXrGlasses.get();
     private boolean mouseBound;
     private String boundMouseDescriptor;
@@ -2188,6 +2190,7 @@ public final class MainActivity extends Activity {
     private void enableGlassesMode() {
         if (glassesStarting) return;
         glassesStarting = true;
+        externalDisplayBeforeGlasses = externalDisplay == null ? -1 : externalDisplay.getDisplayId();
         updateGlassesButton();
         showGlassesStatus("正在启动 OpenXR 会话…");
 
@@ -2234,7 +2237,10 @@ public final class MainActivity extends Activity {
                     updateGlassesButton();
                     showGlassesStatus("眼镜模式启动失败：" + (failure == null ? "未知错误" : failure), true);
                     status("眼镜模式启动失败：" + failure);
-                    restoreExternalOutput();
+                    // A failed start must leave the UI exactly as it was. Never spin up
+                    // a Presentation here: on a foldable that used to paint a black
+                    // window over the cover screen and eat the back gesture.
+                    restoreExternalDisplayIfAny();
                     return;
                 }
                 glassesMode = true;
@@ -2265,7 +2271,7 @@ public final class MainActivity extends Activity {
         getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", false).apply();
         updateGlassesButton();
         showGlassesStatus("");
-        restoreExternalOutput();
+        restoreExternalDisplayIfAny();
         status("眼镜模式已关闭");
     }
 
@@ -2364,6 +2370,32 @@ public final class MainActivity extends Activity {
         glassesStatusView.setVisibility(View.VISIBLE);
         glassesStatusView.setText(text);
         glassesStatusView.setTextColor(isError && theme != null ? theme.softRedText : theme.textMuted);
+    }
+
+    /**
+     * Puts the normal Presentation back on the display it was using before glasses
+     * mode, and only when that display still looks like a real external monitor.
+     * Unlike {@link #restoreExternalOutput()} this never starts a new Shizuku
+     * round trip, so a failed glasses start cannot leave the app in a state where a
+     * Presentation covers the phone's own screen.
+     */
+    private void restoreExternalDisplayIfAny() {
+        int previous = externalDisplayBeforeGlasses;
+        externalDisplayBeforeGlasses = -1;
+        if (previous < 0 || displayService == null) {
+            externalDisplay = findExternalDisplay();
+            updateMonitorLabel();
+            return;
+        }
+        Display target = displayManager == null ? null : displayManager.getDisplay(previous);
+        if (target == null || isBuiltInPanel(target)) {
+            Log.i(TAG, "not restoring output on display " + previous + ": gone or built-in");
+            externalDisplay = findExternalDisplay();
+            updateMonitorLabel();
+            return;
+        }
+        externalDisplay = target;
+        showExternalOutput();
     }
 
     /** Restores the normal Presentation path after glasses mode is turned off. */
@@ -8327,17 +8359,52 @@ public final class MainActivity extends Activity {
         launchPackageOnOutput(packageName, activityName);
     }
 
+    /**
+     * Finds the display the virtual-screen output should target.
+     *
+     * <p>Foldables expose their cover screen as an extra {@code INTERNAL} display that
+     * carries {@link Display#FLAG_PRESENTATION}, exactly like a real external monitor.
+     * Treating it as an external display used to place a black full-screen
+     * {@link Presentation} over the cover screen that also swallowed the back gesture.
+     * Built-in secondary panels are therefore filtered out by display group and by
+     * their {@code local:} unique id.
+     */
     private Display findExternalDisplay() {
         if (displayManager == null) return null;
         Display best = null;
         for (Display display : displayManager.getDisplays()) {
             if (display.getDisplayId() == Display.DEFAULT_DISPLAY
                     || display.getDisplayId() == virtualDisplayId
+                    || display.getDisplayId() == externalDisplayBeforeGlasses
                     || (display.getFlags() & Display.FLAG_PRESENTATION) == 0) continue;
+            if (isBuiltInPanel(display)) continue;
             if (best == null || display.getMode().getPhysicalWidth() * display.getMode().getPhysicalHeight()
                     > best.getMode().getPhysicalWidth() * best.getMode().getPhysicalHeight()) best = display;
         }
         return best;
+    }
+
+    /**
+     * True for a panel built into this device, including the cover screen of a foldable.
+     *
+     * <p>A foldable exposes its cover screen as a second {@code INTERNAL} display that
+     * also carries {@link Display#FLAG_PRESENTATION}, so flag inspection alone cannot
+     * tell it apart from a monitor. Both built-in panels however report the same
+     * {@link Display#getName()} as the default display (the display device name from
+     * the panel), while an external monitor reports its own EDID name. This is the
+     * only discriminator available through the public SDK: {@code Display.getType()}
+     * and {@code Display.getUniqueId()} are both hidden APIs.
+     */
+    private boolean isBuiltInPanel(Display display) {
+        if (display == null) return true;
+        if (display.getDisplayId() == Display.DEFAULT_DISPLAY) return true;
+        if (displayManager == null) return false;
+        Display defaultDisplay = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        if (defaultDisplay == null) return false;
+        String name = display.getName();
+        String defaultName = defaultDisplay.getName();
+        if (name == null || name.isEmpty()) return false;
+        return name.equals(defaultName);
     }
 
     private boolean refreshExternalDisplayGeometry() {

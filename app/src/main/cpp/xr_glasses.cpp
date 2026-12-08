@@ -85,8 +85,33 @@ xr_result_name(XrResult r)
 	case XR_ERROR_EXTENSION_NOT_PRESENT: return "XR_ERROR_EXTENSION_NOT_PRESENT";
 	case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
 	case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
+	case XR_ERROR_API_VERSION_UNSUPPORTED: return "XR_ERROR_API_VERSION_UNSUPPORTED";
+	case XR_ERROR_INITIALIZATION_FAILED: return "XR_ERROR_INITIALIZATION_FAILED";
+	case XR_ERROR_PATH_UNSUPPORTED: return "XR_ERROR_PATH_UNSUPPORTED";
+	case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
+	case XR_ERROR_SIZE_INSUFFICIENT: return "XR_ERROR_SIZE_INSUFFICIENT";
+	case XR_ERROR_SESSION_NOT_RUNNING: return "XR_ERROR_SESSION_NOT_RUNNING";
+	case XR_ERROR_SESSION_LOST: return "XR_ERROR_SESSION_LOST";
+	case XR_ERROR_SYSTEM_INVALID: return "XR_ERROR_SYSTEM_INVALID";
+	case XR_ERROR_FORM_FACTOR_UNAVAILABLE: return "XR_ERROR_FORM_FACTOR_UNAVAILABLE";
+	case XR_ERROR_FORM_FACTOR_UNSUPPORTED: return "XR_ERROR_FORM_FACTOR_UNSUPPORTED";
+	case XR_ERROR_FILE_ACCESS_ERROR: return "XR_ERROR_FILE_ACCESS_ERROR";
+	case XR_ERROR_PERMISSION_INSUFFICIENT: return "XR_ERROR_PERMISSION_INSUFFICIENT";
 	default: return "XR_ERROR_<other>";
 	}
+}
+
+/**
+ * "XR_ERROR_<other>(-52)" style text. The runtime can return codes this table does
+ * not name (for example a vendor error), and losing the number makes the log
+ * impossible to diagnose.
+ */
+std::string
+describe_result(XrResult r)
+{
+	char buf[96];
+	snprintf(buf, sizeof(buf), "%s(%d)", xr_result_name(r), static_cast<int>(r));
+	return std::string(buf);
 }
 
 XrQuaternionf
@@ -485,8 +510,45 @@ private:
 	bool
 	init_all(JNIEnv *env)
 	{
-		return init_instance() && init_egl() && init_source_texture(env) && init_session() &&
-		       init_swapchain() && init_gl();
+		// Order matters: on Android the loader cannot resolve the runtime broker
+		// until it has been handed the JavaVM and Activity through
+		// xrInitializeLoaderKHR. Calling xrEnumerateInstanceExtensionProperties
+		// before this fails with "LoadRuntime cannot run because
+		// xrInitializeLoaderKHR was not successfully called".
+		return init_loader(env) && init_instance() && init_egl() && init_source_texture(env) &&
+		       init_session() && init_swapchain() && init_gl();
+	}
+
+	/**
+	 * Android-specific loader initialization (XR_KHR_loader_init_android).
+	 *
+	 * The loader needs the application's JavaVM and Context so it can query the
+	 * Khronos runtime broker for the selected runtime and load it into this
+	 * process. Without this call every subsequent call fails.
+	 */
+	bool
+	init_loader(JNIEnv *env)
+	{
+		PFN_xrVoidFunction raw = nullptr;
+		XrResult r = xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", &raw);
+		if (XR_FAILED(r) || raw == nullptr) {
+			set_error(std::string("xrInitializeLoaderKHR is unavailable -> ") + describe_result(r));
+			return false;
+		}
+		auto initialize = reinterpret_cast<PFN_xrInitializeLoaderKHR>(raw);
+
+		XrLoaderInitInfoAndroidKHR android_info{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+		android_info.applicationVM = vm;
+		android_info.applicationContext = activity_ref;
+
+		r = initialize(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR *>(&android_info));
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrInitializeLoaderKHR -> ") + describe_result(r) +
+			          " (is a runtime selected in the OpenXR Runtime Broker?)");
+			return false;
+		}
+		LOGI("loader initialized with the JavaVM and the Activity context");
+		return true;
 	}
 
 	bool
@@ -495,14 +557,14 @@ private:
 		uint32_t ext_count = 0;
 		XrResult r = xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrEnumerateInstanceExtensionProperties -> ") + xr_result_name(r));
+			set_error(std::string("xrEnumerateInstanceExtensionProperties -> ") + describe_result(r));
 			return false;
 		}
 		std::vector<XrExtensionProperties> exts(ext_count, {XR_TYPE_EXTENSION_PROPERTIES});
 		if (ext_count > 0) {
 			r = xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, exts.data());
 			if (XR_FAILED(r)) {
-				set_error(std::string("extension enumeration -> ") + xr_result_name(r));
+				set_error(std::string("extension enumeration -> ") + describe_result(r));
 				return false;
 			}
 		}
@@ -553,7 +615,7 @@ private:
 
 		r = xrCreateInstance(&create_info, &instance);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrCreateInstance -> ") + xr_result_name(r) +
+			set_error(std::string("xrCreateInstance -> ") + describe_result(r) +
 			          " (is Monado CV10 selected in the OpenXR Runtime Broker?)");
 			return false;
 		}
@@ -568,7 +630,7 @@ private:
 		system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
 		r = xrGetSystem(instance, &system_info, &system_id);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrGetSystem -> ") + xr_result_name(r) +
+			set_error(std::string("xrGetSystem -> ") + describe_result(r) +
 			          " (is the CV10 connected and its USB access granted?)");
 			return false;
 		}
@@ -585,7 +647,7 @@ private:
 		PFN_xrVoidFunction raw = nullptr;
 		r = xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR", &raw);
 		if (XR_FAILED(r) || raw == nullptr) {
-			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR -> ") + xr_result_name(r));
+			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR -> ") + describe_result(r));
 			return false;
 		}
 		fn_get_gles_requirements = reinterpret_cast<PFN_xrGetOpenGLESGraphicsRequirementsKHR>(raw);
@@ -598,7 +660,7 @@ private:
 		XrGraphicsRequirementsOpenGLESKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
 		const XrResult r = fn_get_gles_requirements(instance, system_id, &requirements);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR call -> ") + xr_result_name(r));
+			set_error(std::string("xrGetOpenGLESGraphicsRequirementsKHR call -> ") + describe_result(r));
 			return false;
 		}
 
@@ -716,7 +778,7 @@ private:
 		session_info.systemId = system_id;
 		XrResult r = xrCreateSession(instance, &session_info, &session);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrCreateSession -> ") + xr_result_name(r));
+			set_error(std::string("xrCreateSession -> ") + describe_result(r));
 			return false;
 		}
 
@@ -750,7 +812,7 @@ private:
 		space_info.poseInReferenceSpace.orientation.w = 1.0f;
 		r = xrCreateReferenceSpace(session, &space_info, &app_space);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrCreateReferenceSpace -> ") + xr_result_name(r));
+			set_error(std::string("xrCreateReferenceSpace -> ") + describe_result(r));
 			return false;
 		}
 
@@ -760,7 +822,7 @@ private:
 		view_info.poseInReferenceSpace.orientation.w = 1.0f;
 		r = xrCreateReferenceSpace(session, &view_info, &head_space);
 		if (XR_FAILED(r)) {
-			LOGE("xrCreateReferenceSpace(VIEW) -> %s", xr_result_name(r));
+			LOGE("xrCreateReferenceSpace(VIEW) -> %s", describe_result(r).c_str());
 			head_space = XR_NULL_HANDLE;
 		}
 		return true;
@@ -772,14 +834,14 @@ private:
 		uint32_t format_count = 0;
 		XrResult r = xrEnumerateSwapchainFormats(session, 0, &format_count, nullptr);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrEnumerateSwapchainFormats -> ") + xr_result_name(r));
+			set_error(std::string("xrEnumerateSwapchainFormats -> ") + describe_result(r));
 			return false;
 		}
 		std::vector<int64_t> formats(format_count);
 		if (format_count > 0) {
 			r = xrEnumerateSwapchainFormats(session, format_count, &format_count, formats.data());
 			if (XR_FAILED(r)) {
-				set_error(std::string("xrEnumerateSwapchainFormats(2) -> ") + xr_result_name(r));
+				set_error(std::string("xrEnumerateSwapchainFormats(2) -> ") + describe_result(r));
 				return false;
 			}
 		}
@@ -822,7 +884,7 @@ private:
 		sci.mipCount = 1;
 		r = xrCreateSwapchain(session, &sci, &swapchain);
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrCreateSwapchain -> ") + xr_result_name(r));
+			set_error(std::string("xrCreateSwapchain -> ") + describe_result(r));
 			return false;
 		}
 
@@ -836,7 +898,7 @@ private:
 		r = xrEnumerateSwapchainImages(swapchain, image_count, &image_count,
 		                               reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
 		if (XR_FAILED(r)) {
-			set_error(std::string("xrEnumerateSwapchainImages -> ") + xr_result_name(r));
+			set_error(std::string("xrEnumerateSwapchainImages -> ") + describe_result(r));
 			return false;
 		}
 		swapchain_textures.clear();
@@ -935,13 +997,13 @@ private:
 			XrFrameState frame_state{XR_TYPE_FRAME_STATE};
 			XrResult r = xrWaitFrame(session, &wait_info, &frame_state);
 			if (XR_FAILED(r)) {
-				LOGE("xrWaitFrame -> %s", xr_result_name(r));
+				LOGE("xrWaitFrame -> %s", describe_result(r).c_str());
 				break;
 			}
 			XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
 			r = xrBeginFrame(session, &begin_info);
 			if (XR_FAILED(r)) {
-				LOGE("xrBeginFrame -> %s", xr_result_name(r));
+				LOGE("xrBeginFrame -> %s", describe_result(r).c_str());
 				break;
 			}
 
@@ -969,7 +1031,7 @@ private:
 
 			r = xrEndFrame(session, &end_info);
 			if (XR_FAILED(r)) {
-				LOGE("xrEndFrame -> %s", xr_result_name(r));
+				LOGE("xrEndFrame -> %s", describe_result(r).c_str());
 			} else if (rendered) {
 				frames_rendered.fetch_add(1);
 			}
@@ -992,7 +1054,7 @@ private:
 				session_running = true;
 				LOGI("session begun");
 			} else {
-				LOGE("xrBeginSession -> %s", xr_result_name(r));
+				LOGE("xrBeginSession -> %s", describe_result(r).c_str());
 			}
 			break;
 		}

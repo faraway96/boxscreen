@@ -11,16 +11,19 @@
 #include <android/log.h>
 #include <jni.h>
 
+// EGL must be included before openxr_platform.h: the Android GLES binding struct
+// embeds EGLDisplay/EGLConfig/EGLContext, and openxr_platform.h does not pull in
+// the EGL headers itself.
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
-
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GLES3/gl3.h>
-#include <GLES2/gl2ext.h>
 
 #include <atomic>
 #include <chrono>
@@ -424,6 +427,7 @@ public:
 		requested_height.store(height > 0 ? height : 1080);
 	}
 
+	jobject surface_texture_ref() const { return surface_texture; }
 	GLuint source_texture_id() const { return source_texture.load(); }
 	int swapchain_width_px() const { return swapchain_width.load(); }
 	int swapchain_height_px() const { return swapchain_height.load(); }
@@ -1367,10 +1371,8 @@ JNIEXPORT jobject JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeSurfaceTexture(JNIEnv *env, jclass, jlong)
 {
 	GlassesClient *client = current_client();
-	if (client == nullptr || client->surface_texture == nullptr) {
-		return nullptr;
-	}
-	return env->NewLocalRef(client->surface_texture);
+	jobject texture = client == nullptr ? nullptr : client->surface_texture_ref();
+	return texture == nullptr ? nullptr : env->NewLocalRef(texture);
 }
 
 JNIEXPORT void JNICALL
@@ -1400,7 +1402,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeScreenGeometry(JNIEnv *env, jclass
 	if (out == nullptr) {
 		return nullptr;
 	}
-	jfloat values[4] = {0f, 0f, 0f, 0f};
+	jfloat values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 	GlassesClient *client = current_client();
 	if (client != nullptr) {
 		client->screen_geometry(values);

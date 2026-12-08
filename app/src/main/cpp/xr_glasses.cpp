@@ -579,8 +579,37 @@ public:
 
 	jobject surface_texture_ref() const { return surface_texture; }
 	jobject carrier_surface_texture_ref() const { return carrier_surface_texture; }
-	bool init_carrier_public(JNIEnv *env) { return init_carrier(env); }
 	void set_carrier_visible(bool visible) { carrier_visible.store(visible); }
+
+	/**
+	 * Asks the render thread to create the overlay texture and waits for it.
+	 *
+	 * <p>glGenTextures needs the EGL context that is only current on the render
+	 * thread, so a direct call from the UI thread cannot work: it returned 0 and the
+	 * desktop overlay silently disappeared.
+	 */
+	jobject request_carrier_texture(JNIEnv *env)
+	{
+		if (carrier_surface_texture != nullptr) {
+			return env->NewLocalRef(carrier_surface_texture);
+		}
+		if (!running.load()) {
+			return nullptr;
+		}
+		carrier_requested.store(true);
+		// The render loop services the request at the top of each frame; 90 Hz means
+		// this resolves in a few milliseconds.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (carrier_surface_texture == nullptr && running.load() &&
+		       std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		if (carrier_surface_texture == nullptr) {
+			set_error("the render thread did not create the desktop overlay texture");
+			return nullptr;
+		}
+		return env->NewLocalRef(carrier_surface_texture);
+	}
 	GLuint source_texture_id() const { return source_texture.load(); }
 	int swapchain_width_px() const { return eye_width[0].load(); }
 	int swapchain_height_px() const { return eye_height[0].load(); }
@@ -1311,6 +1340,13 @@ private:
 				apply_recenter(frame_state.predictedDisplayTime);
 			}
 
+			// Creating the overlay texture needs this thread's EGL context.
+			if (carrier_requested.exchange(false) && carrier_surface_texture == nullptr) {
+				if (!init_carrier(env)) {
+					LOGE("could not create the desktop overlay texture");
+				}
+			}
+
 			bool rendered = false;
 			XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
 			XrCompositionLayerProjectionView projection_views[2] = {
@@ -1908,6 +1944,8 @@ private:
 	std::atomic<float> screen_fov_deg{38.0f};
 	std::atomic<float> screen_yaw_deg{0.0f};
 	std::atomic<bool> recenter_requested{false};
+	/** Set by the UI thread; the render thread creates the overlay texture. */
+	std::atomic<bool> carrier_requested{false};
 
 	// Near/far bounds for the projection matrix. The panel sits at 1.2-4 m, so a
 	// narrow range keeps depth precision high without clipping the screen.
@@ -2023,9 +2061,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeCarrierSurfaceTexture(JNIEnv *env,
 {
 	GlassesClient *client = current_client();
 	if (client == nullptr) return nullptr;
-	if (!client->init_carrier_public(env)) return nullptr;
-	jobject texture = client->carrier_surface_texture_ref();
-	return texture == nullptr ? nullptr : env->NewLocalRef(texture);
+	return client->request_carrier_texture(env);
 }
 
 JNIEXPORT void JNICALL

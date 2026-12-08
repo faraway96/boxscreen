@@ -1385,6 +1385,20 @@ private:
 			} else if (rendered) {
 				frames_rendered.fetch_add(1);
 			}
+
+			// Frame-loop health. Without this a silent stall looks identical to a
+			// black screen with no error, which is exactly how the empty-desktop bug
+			// presented itself.
+			const int64_t now_frame_ns = now_ns();
+			int64_t last_frame_ns = last_frame_log_ns.load();
+			if (now_frame_ns - last_frame_ns > 1000000000LL) {
+				if (last_frame_log_ns.compare_exchange_strong(last_frame_ns, now_frame_ns)) {
+					LOGI("frame loop: shouldRender=%d rendered=%d layers=%u total=%lld endFrame=%s",
+					     frame_state.shouldRender ? 1 : 0, rendered ? 1 : 0,
+					     static_cast<unsigned>(end_info.layerCount),
+					     frames_rendered.load(), describe_result(r).c_str());
+				}
+			}
 		}
 
 		if (session_running) {
@@ -1955,6 +1969,7 @@ private:
 	static constexpr float kCarrierOffsetM = 0.01f;
 
 	std::atomic<long long> frames_rendered{0};
+	std::atomic<int64_t> last_frame_log_ns{0};
 	std::atomic<int64_t> stats_start_ns{0};
 	std::atomic<XrSessionState> session_state{kSessionUnknown};
 

@@ -10,10 +10,16 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # GitHub-hosted runners ship a complete Android SDK; the setup-android action is
+  # not used because it still asks sdkmanager for the retired "tools" package.
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
 jobs:
   assemble:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,23 +30,45 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install platform, build tools and NDK
+      - name: Report preinstalled Android SDK
         run: |
           set -eux
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install \
+          echo "SDK root: $ANDROID_SDK_ROOT"
+          ls "$ANDROID_SDK_ROOT" || true
+          SDKM="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM=$(find "$ANDROID_SDK_ROOT" -name sdkmanager -type f | head -1)
+          fi
+          echo "sdkmanager: $SDKM"
+          echo "SDKM=$SDKM" >> "$GITHUB_ENV"
+          "$SDKM" --version || true
+
+      - name: Install platform, build tools, NDK and CMake
+        run: |
+          set -eux
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          # Install one at a time so a single retired package cannot abort the step,
+          # and let sdkmanager update itself first.
+          for pkg in \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;27.0.12077973" \
-            "cmake;3.22.1"
+            "cmake;3.22.1"; do
+            "$SDKM" --install "$pkg" || "$SDKM" --install "$pkg"
+          done
+          "$SDKM" --list_installed | head -40
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Show toolchain
+        run: |
+          set -eux
+          java -version
+          ls "$ANDROID_SDK_ROOT/ndk" || true
+          ls "$ANDROID_SDK_ROOT/cmake" || true
 
       # Debug package: adb install -r app-debug.apk
       - name: Build debug APK

@@ -478,6 +478,8 @@ public final class MainActivity extends Activity {
      * instead of imposing the resolution-matched default on every start.
      */
     private boolean densityChosenByUser;
+    /** True when a density was actually stored, which counts as a deliberate choice. */
+    private boolean densityStoredInPreferences;
     private volatile int virtualDisplayId = -1;
     private boolean captureBlockedDisplay;
     private int transitionFramesRemaining;
@@ -848,6 +850,7 @@ public final class MainActivity extends Activity {
         densityInitialized = (savedDensity >= 140 && savedDensity <= 600)
                 || (savedLandscapeDensity >= 140 && savedLandscapeDensity <= 600)
                 || (savedPortraitDensity >= 140 && savedPortraitDensity <= 600);
+        densityStoredInPreferences = densityInitialized;
         showRoleScreen();
         updateGlassesButton();
         // The headset is often already attached when the app starts, so no display
@@ -2537,10 +2540,12 @@ public final class MainActivity extends Activity {
         }
         // A density saved for an earlier 1920 px desktop would lay the new 3200 px desktop
         // out as if it were still 1920 and shrink the UI to a postage stamp, so the first
-        // glasses run after a resolution change uses the matching default. An explicit
-        // choice from the dpi slider is kept, because that is the control the wearer uses
-        // to trade visible content against glyph size.
-        if (seededSize && !densityChosenByUser) {
+        // glasses run after a resolution change uses the matching default. Any density
+        // that was actually stored is treated as a deliberate choice and kept: the dpi
+        // slider is the control the wearer uses to trade visible content against glyph
+        // size, and on this headset that slider can be covered by the runtime's own phone
+        // controller, so the stored value is often the only way to set it.
+        if (seededSize && !densityChosenByUser && !densityStoredInPreferences) {
             densityDpi = GLASSES_DEFAULT_DPI;
             if (portraitMode) {
                 portraitDensityDpi = densityDpi;

@@ -2306,8 +2306,12 @@ public final class MainActivity extends Activity {
         int width = portraitMode ? baseHeight : baseWidth;
         int height = portraitMode ? baseWidth : baseHeight;
         if (width <= 0 || height <= 0) {
-            width = GLASSES_DEFAULT_WIDTH;
-            height = GLASSES_DEFAULT_HEIGHT;
+            // This decides the OpenXR swapchain size, so it has to agree with the virtual
+            // display the desktop renders into. Using the compiled default here while the
+            // display used the preference override made the two disagree and the desktop
+            // was squeezed through a mismatched buffer.
+            width = glassesWidthOverride > 0 ? glassesWidthOverride : GLASSES_DEFAULT_WIDTH;
+            height = glassesHeightOverride > 0 ? glassesHeightOverride : GLASSES_DEFAULT_HEIGHT;
         }
         if (densityDpi <= 0) densityDpi = GLASSES_DEFAULT_DPI;
 

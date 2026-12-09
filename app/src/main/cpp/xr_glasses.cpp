@@ -315,7 +315,10 @@ uniform samplerExternalOES uTex;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
-	oColor = texture(uTex, vUv);
+	// DECODE-ONLY probe: flat magenta bypasses the external texture so the test can
+	// tell "geometry and submission work, sampling is broken" apart from
+	// "nothing reaches the panel at all".
+	oColor = vec4(1.0, 0.0, 1.0, 1.0);
 }
 )GLSL";
 

@@ -1309,6 +1309,24 @@ private:
 		float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 		const bool have_source = pull_source_frame(env, transform);
 
+		// One line per second: whether the desktop texture actually arrived this frame,
+		// and the source surface size the compositor is feeding. A missing source keeps
+		// the eye buffers at their clear colour, which looks exactly like a dead panel.
+		static int64_t last_source_log_ns = 0;
+		static int source_ok_count = 0;
+		static int source_bad_count = 0;
+		if (have_source) {
+			++source_ok_count;
+		} else {
+			++source_bad_count;
+		}
+		const int64_t source_now_ns = now_ns();
+		if (source_now_ns - last_source_log_ns >= 1000000000LL) {
+			last_source_log_ns = source_now_ns;
+			LOGI("source frame: have=%d ok=%d bad=%d transform=[%.2f %.2f %.2f]", have_source ? 1 : 0,
+			     source_ok_count, source_bad_count, transform[0], transform[5], transform[13]);
+		}
+
 		bool ok = true;
 		bool held[2] = {false, false};
 		for (int eye = 0; eye < 2; ++eye) {

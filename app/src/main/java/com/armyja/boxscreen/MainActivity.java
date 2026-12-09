@@ -3121,33 +3121,28 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Descriptor of the first real pointing device, or null when none is attached.
+     * Descriptor of the pointing device to route, or null when none is attached.
      *
-     * <p>Checking {@link InputDevice#SOURCE_MOUSE} alone is not enough: a Bluetooth HID mouse
-     * reports {@code Classes: CURSOR | EXTERNAL} and may declare only
-     * {@link InputDevice#SOURCE_CURSOR}. Such a device was skipped entirely, so the glasses
-     * had no mouse to route and its cursor stayed on the phone screen.
+     * <p>A real mouse reports {@link InputDevice#SOURCE_MOUSE}. A touchpad reports
+     * {@code KEYBOARD|TOUCH|TOUCHPAD} and also carries a cursor bit, so a cursor check alone
+     * picks the built-in touchpad over the actual mouse. Prefer SOURCE_MOUSE and keep the
+     * first other pointer device only as a fallback.
      */
-    /**
-     * {@code InputDevice.SOURCE_CURSOR}, which is hidden from the public SDK: MOUSE plus the
-     * pointer bit. A mask comparison has to require both bits; testing only the pointer bit
-     * matches every device that carries the BUTTON class, keyboards included.
-     */
-    private static final int kSourceCursorMask = 0x00002001;
-
     private String findExternalMouseDescriptor() {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
             if (device == null || device.isVirtual()) continue;
-            // SOURCE_CURSOR is hidden from the public SDK, so it is spelled out here.
-            // Masking with != 0 would match anything carrying the BUTTON bit (a keyboard
-            // does), so require the whole source the way supportsSource does.
-            final int sources = device.getSources();
-            final boolean points = device.supportsSource(InputDevice.SOURCE_MOUSE)
-                    || (sources & kSourceCursorMask) == kSourceCursorMask;
-            if (!points) continue;
             String descriptor = device.getDescriptor();
-            if (descriptor != null && !descriptor.isEmpty()) return descriptor;
+            if (descriptor == null || descriptor.isEmpty()) continue;
+            // The built-in touchpad declares KEYBOARD|MOUSE|TOUCHPAD, so SOURCE_MOUSE alone
+            // does not identify a mouse: the phone's own touchpad matches it and won the scan.
+            // An attached mouse is an external device while the touchpad is part of the
+            // phone, so external plus MOUSE is the pair that picks the right one.
+            final boolean mouse = device.supportsSource(InputDevice.SOURCE_MOUSE);
+            Log.i(TAG, "input device id=" + id + " name=" + device.getName()
+                    + " sources=0x" + Integer.toHexString(device.getSources())
+                    + " mouse=" + mouse + " external=" + device.isExternal());
+            if (mouse && device.isExternal()) return descriptor;
         }
         return null;
     }

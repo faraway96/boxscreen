@@ -2679,6 +2679,15 @@ public final class MainActivity extends Activity {
                     width, height, densityDpi, surface, nativeStatusBar);
             Log.i(TAG, "glasses app display=" + displayId);
             appDisplayId = displayId;
+            // Glasses mode never goes through createVirtualDisplay(), which is the only
+            // other place that enables mouse routing. Without this call a connected mouse
+            // kept its cursor on the phone screen, because nothing ever associated it with
+            // the virtual display that actually carries application content.
+            if (mouseBound && boundMouseDescriptor != null) {
+                rebindMouseToExternalDisplay();
+            } else {
+                autoEnableMouseIfAvailable();
+            }
             syncExternalStatusBarVisibility();
             launchPendingApp();
         } catch (RemoteException | RuntimeException e) {

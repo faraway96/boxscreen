@@ -468,7 +468,7 @@ public final class MainActivity extends Activity {
      * turning the desktop into a handful of giant cards.
      *
      * <p>The panel keeps the largest subtended angle the geometry slider allows (45
-     * degrees, see {@link #GLASSES_FOV_DEFAULT}) at the nearest comfortable distance,
+     * degrees, see {@link #GLASSES_DEFAULT_FOV}) at the nearest comfortable distance,
      * because apparent size turned out to matter more to legibility than pixel density.
      */
     private static final int GLASSES_DEFAULT_WIDTH = 1280;

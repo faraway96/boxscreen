@@ -459,9 +459,21 @@ public final class MainActivity extends Activity {
      * sit behind the runtime's own phone controller on this headset and are impractical
      * to reach during testing.
      */
-    private static final int GLASSES_DEFAULT_WIDTH = 1600;
-    private static final int GLASSES_DEFAULT_HEIGHT = 900;
-    private static final int GLASSES_DEFAULT_DPI = 250;
+    /**
+     * Defaults chosen by measuring the panel against PiliPlus on the real headset.
+     *
+     * <p>1280x720 keeps the desktop at roughly the pixel count one eye can show, so the
+     * cost of drawing higher and having the panel throw it away is gone, and the frame
+     * loop has far more headroom. 260 dpi was the size that read comfortably without
+     * turning the desktop into a handful of giant cards.
+     *
+     * <p>The panel keeps the largest subtended angle the geometry slider allows (45
+     * degrees, see {@link #GLASSES_FOV_DEFAULT}) at the nearest comfortable distance,
+     * because apparent size turned out to matter more to legibility than pixel density.
+     */
+    private static final int GLASSES_DEFAULT_WIDTH = 1280;
+    private static final int GLASSES_DEFAULT_HEIGHT = 720;
+    private static final int GLASSES_DEFAULT_DPI = 260;
 
     /** Preference keys that override the glasses render resolution. */
     private static final String PREF_GLASSES_WIDTH = "glasses_width";
@@ -2013,15 +2025,25 @@ public final class MainActivity extends Activity {
         }, "gamepad-association").start();
     }
 
+    /**
+     * Points the bound mouse at whichever display currently carries application content.
+     *
+     * <p>This used to require an external display, so in glasses mode it returned
+     * immediately: there is no Android external display there, the panels are reached
+     * through the OpenXR runtime. The mouse therefore stayed associated with the phone
+     * screen and its cursor was drawn there instead of inside the virtual display.
+     */
     private void rebindMouseToExternalDisplay() {
-        if (displayService == null || externalDisplay == null || boundMouseDescriptor == null) return;
+        if (displayService == null || boundMouseDescriptor == null) return;
+        final int target = activeAppDisplayId();
+        if (target < 0) return;
         try {
-            displayService.setMouseDisplay(boundMouseDescriptor, externalDisplay.getDisplayId());
+            displayService.setMouseDisplay(boundMouseDescriptor, target);
             if (mousePointerView != null) mousePointerView.setForwarding(true);
-            Log.i(TAG, "restored mouse association to external display="
-                    + externalDisplay.getDisplayId());
+            Log.i(TAG, "mouse association set to display=" + target
+                    + (glassesMode ? " (glasses)" : " (external)"));
         } catch (RemoteException | RuntimeException e) {
-            Log.e(TAG, "failed to restore mouse association after display reconnect", e);
+            Log.e(TAG, "failed to set the mouse association to display=" + target, e);
         }
     }
 
@@ -2401,8 +2423,12 @@ public final class MainActivity extends Activity {
     private static final String PREF_GLASSES_DISTANCE = "glasses_distance";
     private static final String PREF_GLASSES_FOV = "glasses_fov";
     private static final String PREF_GLASSES_YAW = "glasses_yaw";
-    private static final float GLASSES_DEFAULT_DISTANCE = 2.0f;
-    private static final float GLASSES_DEFAULT_FOV = 38.0f;
+    // The panel is placed at the nearest comfortable distance and given the widest
+    // subtended angle the slider allows. Legibility on this headset followed apparent
+    // size far more strongly than pixel density, so shrinking the panel to raise density
+    // consistently read worse.
+    private static final float GLASSES_DEFAULT_DISTANCE = 1.2f;
+    private static final float GLASSES_DEFAULT_FOV = 45.0f;
     private static final float GLASSES_MIN_DISTANCE = 1.2f;
     private static final float GLASSES_MAX_DISTANCE = 4.0f;
     private static final float GLASSES_MIN_FOV = 28.0f;

@@ -188,8 +188,3 @@ carrier 默认开启（MainActivity:2596）→ 每帧带非法 quad 层 → 整�
 交换链图像泄漏（:1473-1501）：eye0 渲染成功、eye1 失败时，eye0 已 acquire 的图像没 release → 图像耗尽后卡死；
 recenter 强制位置有效（:1680）：CV10 默认 3DoF 位置不 TRACKED → 回正可能被跳过，应只取 yaw；
 每帧无条件 updateTexImage（轻微）；无 CF20 输入（同我们 P1）。
-
-**交付物**
-- 代码包：`boxscreen-route1.tar.gz`（已 WeLink 推送）
-- 设计文档：`BoxScreen-P1-桥接设计.md`（§13 Route 1 实施）
-- 调研：`调研报告.md`（15 节）

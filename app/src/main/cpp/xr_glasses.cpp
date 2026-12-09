@@ -1388,11 +1388,9 @@ private:
 		if (egl_display != EGL_NO_DISPLAY) {
 			eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
 		}
-		for (int eye = 0; eye < 2; ++eye) {
-			if (quad_swapchain != XR_NULL_HANDLE) {
-				xrDestroySwapchain(quad_swapchain);
-				quad_swapchain = XR_NULL_HANDLE;
-			}
+		if (quad_swapchain != XR_NULL_HANDLE) {
+			xrDestroySwapchain(quad_swapchain);
+			quad_swapchain = XR_NULL_HANDLE;
 		}
 		if (head_space != XR_NULL_HANDLE) {
 			xrDestroySpace(head_space);
@@ -1455,9 +1453,8 @@ private:
 	std::condition_variable source_cv;
 
 	std::atomic<GLuint> source_texture{0};
-	/** Per-eye render target size; the runtime recommends these from the panel. */
-	// Recommeded per-eye sizes, kept for logging only: the quad buffer below is what
-	// actually gets sampled.
+	// Per-eye sizes the runtime recommends for this panel. Kept for logging only: the
+	// quad buffer below is what actually gets sampled.
 	std::atomic<int> recommended_eye_width[2] = {{0}, {0}};
 	std::atomic<int> recommended_eye_height[2] = {{0}, {0}};
 	std::atomic<int> requested_width{1920};
@@ -1471,9 +1468,6 @@ private:
 	std::atomic<float> screen_fov_deg{38.0f};
 	std::atomic<float> screen_yaw_deg{0.0f};
 	std::atomic<bool> recenter_requested{false};
-
-	// Near/far bounds for the projection matrix. The panel sits at 1.2-4 m, so a
-	// narrow range keeps depth precision high without clipping the screen.
 
 	std::atomic<long long> frames_rendered{0};
 	std::atomic<int64_t> last_frame_log_ns{0};

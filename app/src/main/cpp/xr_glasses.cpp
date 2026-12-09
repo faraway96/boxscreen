@@ -229,18 +229,22 @@ mat4_view_from_pose(const XrPosef &pose)
 	const float ty = pose.position.y;
 	const float tz = pose.position.z;
 
-	// R^T is the inverse rotation; translation becomes -R^T * t.
+	// The view matrix is the inverse head pose, so its rotation is R^T and its
+	// translation is -R^T * t. Storage is column-major, so m[c * 4 + r] holds
+	// R^T[r][c], which is R[c][r]: column 0 is (r00, r10, r20), not (r00, r01, r02).
+	// Writing the untransposed rows here paired R with a -R^T * t translation and
+	// pushed the whole panel out of the frustum, which rendered as a black panel.
 	Mat4 out{};
 	out.m[0] = r00;
-	out.m[1] = r01;
-	out.m[2] = r02;
+	out.m[1] = r10;
+	out.m[2] = r20;
 	out.m[3] = 0.0f;
-	out.m[4] = r10;
+	out.m[4] = r01;
 	out.m[5] = r11;
-	out.m[6] = r12;
+	out.m[6] = r21;
 	out.m[7] = 0.0f;
-	out.m[8] = r20;
-	out.m[9] = r21;
+	out.m[8] = r02;
+	out.m[9] = r12;
 	out.m[10] = r22;
 	out.m[11] = 0.0f;
 	out.m[12] = -(r00 * tx + r10 * ty + r20 * tz);
@@ -273,10 +277,12 @@ mat4_projection_from_fov(const XrFovf &fov, float near_z, float far_z)
 
 	const float near_minus_far = near_z - far_z;
 
+	// Column-major: m[c * 4 + r]. The off-centre terms in column 2 are the standard
+	// OpenXR form used by hello_xr, and m[14] carries the perspective divide.
 	Mat4 out{};
 	out.m[0] = 2.0f / tan_width;
 	// OpenXR swapchain images are top-left origin while GL clip space is +Y up, so the
-	// Y term is negated here. Flipping anywhere else would double-correct.
+	// Y terms are negated here. Flipping anywhere else would double-correct.
 	out.m[5] = -2.0f / tan_height;
 	out.m[8] = (tan_right + tan_left) / tan_width;
 	out.m[9] = (tan_up + tan_down) / tan_height;

@@ -445,19 +445,27 @@ public final class MainActivity extends Activity {
     /**
      * Virtual-display size used when glasses mode runs without an external display.
      *
-     * <p>The CV10 panels are 3200x1600 for both eyes together, so each eye sees roughly
-     * 1600 px across. Rendering the desktop at 1920 px wide therefore shrank every glyph
-     * to about 0.83x before it ever reached the panel, and text never resolved. 3200 px
-     * makes one desktop pixel land on one panel pixel, which is the sharpest the optics
-     * can carry.
+     * <p>This is the render resolution of the desktop, and it is the main sharpness knob.
+     * The CV10 panels are 3200x1600 for both eyes together, so each eye is shown the
+     * whole desktop squeezed into roughly 1280-1600 px. Rendering far above that only
+     * pays for pixels the panel throws away, while rendering below it loses detail.
      *
-     * <p>The density has to scale with the pixel count or the UI would shrink to a
-     * postage stamp: 1920 px ran at 250 dpi, which is 7.68 px per dpi, so 3200 px needs
-     * about 417 dpi to look the same size while being genuinely sharper.
+     * <p>A quad layer shows the entire texture to each eye, so the useful width is close
+     * to what one eye resolves, not the combined panel width. 3200 was chosen when the
+     * panel was assumed to show the full texture at 1:1; 1600 matches what an eye can
+     * actually resolve and is the cheaper, sharper starting point.
+     *
+     * <p>All three values can be overridden from preferences, because the in-app sliders
+     * sit behind the runtime's own phone controller on this headset and are impractical
+     * to reach during testing.
      */
-    private static final int GLASSES_DEFAULT_WIDTH = 3200;
-    private static final int GLASSES_DEFAULT_HEIGHT = 1800;
-    private static final int GLASSES_DEFAULT_DPI = 417;
+    private static final int GLASSES_DEFAULT_WIDTH = 1600;
+    private static final int GLASSES_DEFAULT_HEIGHT = 900;
+    private static final int GLASSES_DEFAULT_DPI = 250;
+
+    /** Preference keys that override the glasses render resolution. */
+    private static final String PREF_GLASSES_WIDTH = "glasses_width";
+    private static final String PREF_GLASSES_HEIGHT = "glasses_height";
     /**
      * Name prefix of both virtual displays glasses mode creates. The display listener uses it
      * to tell our own screens apart from a real monitor, because every one of them carries
@@ -480,6 +488,9 @@ public final class MainActivity extends Activity {
     private boolean densityChosenByUser;
     /** True when a density was actually stored, which counts as a deliberate choice. */
     private boolean densityStoredInPreferences;
+    /** Render resolution override from preferences; 0 means use the compiled default. */
+    private int glassesWidthOverride;
+    private int glassesHeightOverride;
     private volatile int virtualDisplayId = -1;
     private boolean captureBlockedDisplay;
     private int transitionFramesRemaining;
@@ -836,6 +847,18 @@ public final class MainActivity extends Activity {
                     recentAppPackages.add(packageName);
                 }
             }
+        }
+        // Optional overrides for the glasses render resolution. Kept in preferences rather
+        // than only in code because the in-app controls are covered by the runtime's phone
+        // controller, so tuning during bring-up has to go through adb.
+        int savedGlassesWidth = preferences.getInt(PREF_GLASSES_WIDTH, 0);
+        int savedGlassesHeight = preferences.getInt(PREF_GLASSES_HEIGHT, 0);
+        if (savedGlassesWidth >= 640 && savedGlassesWidth <= 4096
+                && savedGlassesHeight >= 360 && savedGlassesHeight <= 4096) {
+            glassesWidthOverride = savedGlassesWidth;
+            glassesHeightOverride = savedGlassesHeight;
+            Log.i(TAG, "glasses resolution override " + glassesWidthOverride + "x"
+                    + glassesHeightOverride + " from preferences");
         }
         int savedDensity = preferences.getInt("virtual_density", 0);
         int savedLandscapeDensity = preferences.getInt("virtual_density_landscape", 0);
@@ -2535,8 +2558,10 @@ public final class MainActivity extends Activity {
         // back to 1920x1080 and the output view skipped its buffered path.
         final boolean seededSize = baseWidth <= 0 || baseHeight <= 0;
         if (seededSize) {
-            baseWidth = GLASSES_DEFAULT_WIDTH;
-            baseHeight = GLASSES_DEFAULT_HEIGHT;
+            baseWidth = glassesWidthOverride > 0 ? glassesWidthOverride : GLASSES_DEFAULT_WIDTH;
+            baseHeight = glassesHeightOverride > 0 ? glassesHeightOverride : GLASSES_DEFAULT_HEIGHT;
+            Log.i(TAG, "glasses render resolution " + baseWidth + "x" + baseHeight
+                    + (glassesWidthOverride > 0 ? " (preference override)" : " (built-in default)"));
         }
         // A density saved for an earlier 1920 px desktop would lay the new 3200 px desktop
         // out as if it were still 1920 and shrink the UI to a postage stamp, so the first

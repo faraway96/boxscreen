@@ -161,138 +161,6 @@ now_ns()
 }
 
 // ---------------------------------------------------------------------------
-// 4x4 matrix helpers (column-major, as GLSL expects)
-// ---------------------------------------------------------------------------
-
-struct Mat4 {
-	float m[16];
-
-	static Mat4
-	identity()
-	{
-		Mat4 out{};
-		out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.0f;
-		return out;
-	}
-};
-
-/** out = a * b */
-Mat4
-mat4_mul(const Mat4 &a, const Mat4 &b)
-{
-	Mat4 out{};
-	for (int col = 0; col < 4; ++col) {
-		for (int row = 0; row < 4; ++row) {
-			float sum = 0.0f;
-			for (int k = 0; k < 4; ++k) {
-				sum += a.m[k * 4 + row] * b.m[col * 4 + k];
-			}
-			out.m[col * 4 + row] = sum;
-		}
-	}
-	return out;
-}
-
-/**
- * Inverse of a rigid transform expressed as (position, quaternion).
- *
- * The view matrix is the inverse of the eye pose: R^T for the rotation and
- * -R^T * t for the translation. Building it directly from the quaternion avoids
- * a general 4x4 inverse and keeps the rotation orthonormal.
- */
-Mat4
-mat4_view_from_pose(const XrPosef &pose)
-{
-	const XrQuaternionf q = pose.orientation;
-	const float xx = q.x * q.x;
-	const float yy = q.y * q.y;
-	const float zz = q.z * q.z;
-	const float xy = q.x * q.y;
-	const float xz = q.x * q.z;
-	const float yz = q.y * q.z;
-	const float wx = q.w * q.x;
-	const float wy = q.w * q.y;
-	const float wz = q.w * q.z;
-
-	// Rotation matrix R (row-major conceptual, stored column-major below).
-	const float r00 = 1.0f - 2.0f * (yy + zz);
-	const float r01 = 2.0f * (xy - wz);
-	const float r02 = 2.0f * (xz + wy);
-	const float r10 = 2.0f * (xy + wz);
-	const float r11 = 1.0f - 2.0f * (xx + zz);
-	const float r12 = 2.0f * (yz - wx);
-	const float r20 = 2.0f * (xz - wy);
-	const float r21 = 2.0f * (yz + wx);
-	const float r22 = 1.0f - 2.0f * (xx + yy);
-
-	const float tx = pose.position.x;
-	const float ty = pose.position.y;
-	const float tz = pose.position.z;
-
-	// The view matrix is the inverse head pose, so its rotation is R^T and its
-	// translation is -R^T * t. Storage is column-major, so m[c * 4 + r] holds
-	// R^T[r][c], which is R[c][r]: column 0 is (r00, r10, r20), not (r00, r01, r02).
-	// Writing the untransposed rows here paired R with a -R^T * t translation and
-	// pushed the whole panel out of the frustum, which rendered as a black panel.
-	Mat4 out{};
-	out.m[0] = r00;
-	out.m[1] = r10;
-	out.m[2] = r20;
-	out.m[3] = 0.0f;
-	out.m[4] = r01;
-	out.m[5] = r11;
-	out.m[6] = r21;
-	out.m[7] = 0.0f;
-	out.m[8] = r02;
-	out.m[9] = r12;
-	out.m[10] = r22;
-	out.m[11] = 0.0f;
-	out.m[12] = -(r00 * tx + r10 * ty + r20 * tz);
-	out.m[13] = -(r01 * tx + r11 * ty + r21 * tz);
-	out.m[14] = -(r02 * tx + r12 * ty + r22 * tz);
-	out.m[15] = 1.0f;
-	return out;
-}
-
-/**
- * Perspective projection from an OpenXR asymmetry FOV.
- *
- * OpenXR angles are signed: angleLeft is negative, angleRight positive, and the
- * Y pair is inverted relative to GL (angleUp positive). Tangents map straight
- * onto the off-centre frustum terms.
- */
-Mat4
-mat4_projection_from_fov(const XrFovf &fov, float near_z, float far_z)
-{
-	const float tan_left = std::tan(fov.angleLeft);
-	const float tan_right = std::tan(fov.angleRight);
-	const float tan_down = std::tan(fov.angleDown);
-	const float tan_up = std::tan(fov.angleUp);
-
-	const float tan_width = tan_right - tan_left;
-	const float tan_height = tan_up - tan_down;
-	if (!(tan_width > 1e-6f) || !(tan_height > 1e-6f)) {
-		return Mat4::identity();
-	}
-
-	const float near_minus_far = near_z - far_z;
-
-	// Column-major: m[c * 4 + r]. The off-centre terms in column 2 are the standard
-	// OpenXR form used by hello_xr, and m[14] carries the perspective divide.
-	Mat4 out{};
-	out.m[0] = 2.0f / tan_width;
-	// OpenXR swapchain images are top-left origin while GL clip space is +Y up, so the
-	// Y terms are negated here. Flipping anywhere else would double-correct.
-	out.m[5] = -2.0f / tan_height;
-	out.m[8] = (tan_right + tan_left) / tan_width;
-	out.m[9] = (tan_up + tan_down) / tan_height;
-	out.m[10] = (far_z + near_z) / near_minus_far;
-	out.m[11] = -1.0f;
-	out.m[14] = (2.0f * far_z * near_z) / near_minus_far;
-	return out;
-}
-
-// ---------------------------------------------------------------------------
 // GL
 // ---------------------------------------------------------------------------
 
@@ -300,11 +168,11 @@ const char *kVertexShader = R"GLSL(#version 300 es
 in vec2 aPos;
 in vec2 aUv;
 uniform mat4 uTexMatrix;
-uniform mat4 uMvp;
 out vec2 vUv;
 void main() {
 	vUv = (uTexMatrix * vec4(aUv, 0.0, 1.0)).xy;
-	gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
+	// The quad layer supplies placement; this pass only fills the buffer.
+	gl_Position = vec4(aPos, 0.0, 1.0);
 }
 )GLSL";
 
@@ -315,11 +183,10 @@ uniform samplerExternalOES uTex;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
-	// DECODE-ONLY probe: sample the real desktop but force full alpha and amplify, so
-	// "texture is empty" and "texture has content but is too dark to see" are no
-	// longer the same picture.
-	vec4 c = texture(uTex, vUv);
-	oColor = vec4(c.rgb * 4.0, 1.0);
+	// The desktop arrives pre-composited by SurfaceFlinger, so it is already opaque
+	// and correctly coloured; forcing alpha to 1 keeps the quad from blending the
+	// panel against whatever the runtime puts behind it.
+	oColor = vec4(texture(uTex, vUv).rgb, 1.0);
 }
 )GLSL";
 
@@ -561,8 +428,8 @@ public:
 		const double seconds = start == 0 ? 0.0 : static_cast<double>(now_ns() - start) / 1e9;
 		const double fps = seconds > 0.5 ? static_cast<double>(rendered) / seconds : 0.0;
 		snprintf(buf, sizeof(buf), "state=%s frames=%lld fps=%.1f eye=%dx%d tex=%u",
-		         session_state_name(session_state.load()), rendered, fps, eye_width[0].load(),
-		         eye_height[0].load(), static_cast<unsigned>(source_texture.load()));
+		         session_state_name(session_state.load()), rendered, fps, quad_width.load(),
+		         quad_height.load(), static_cast<unsigned>(source_texture.load()));
 		return std::string(buf);
 	}
 
@@ -591,8 +458,8 @@ public:
 
 	jobject surface_texture_ref() const { return surface_texture; }
 	GLuint source_texture_id() const { return source_texture.load(); }
-	int swapchain_width_px() const { return eye_width[0].load(); }
-	int swapchain_height_px() const { return eye_height[0].load(); }
+	int swapchain_width_px() const { return quad_width.load(); }
+	int swapchain_height_px() const { return quad_height.load(); }
 
 private:
 	void
@@ -950,8 +817,8 @@ private:
 							for (int eye = 0; eye < 2 && eye < static_cast<int>(prop_count); ++eye) {
 								const uint32_t rw = cfg_views[eye].recommendedImageRectWidth;
 								const uint32_t rh = cfg_views[eye].recommendedImageRectHeight;
-								eye_width[eye].store(static_cast<int>(rw));
-								eye_height[eye].store(static_cast<int>(rh));
+								recommended_eye_width[eye].store(static_cast<int>(rw));
+								recommended_eye_height[eye].store(static_cast<int>(rh));
 								LOGI("recommended eye%d %ux%u", eye, rw, rh);
 							}
 						}
@@ -1044,63 +911,77 @@ private:
 			return false;
 		}
 
-		// A projection layer needs one swapchain per eye, each rendered at the
-		// resolution the runtime recommends for that eye. The older single-panel
-		// quad path shared one 1920x1080 buffer between both eyes, which left each
-		// eye with roughly 960 px of horizontal content against a 1600 px panel:
-		// the whole image was downsampled and text never resolved.
-		for (int eye = 0; eye < 2; ++eye) {
-			XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-			sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-			sci.format = chosen;
-			sci.sampleCount = 1;
-
-			int width = eye_width[eye].load();
-			int height = eye_height[eye].load();
-			if (width <= 0 || height <= 0) {
-				width = requested_width.load();
-				height = requested_height.load();
-			}
-			const int max_w = max_swapchain_width.load();
-			const int max_h = max_swapchain_height.load();
-			if (max_w > 0 && width > max_w) width = max_w;
-			if (max_h > 0 && height > max_h) height = max_h;
-
-			sci.width = static_cast<uint32_t>(width);
-			sci.height = static_cast<uint32_t>(height);
-			sci.faceCount = 1;
-			sci.arraySize = 1;
-			sci.mipCount = 1;
-			r = xrCreateSwapchain(session, &sci, &eye_swapchain[eye]);
-			if (XR_FAILED(r)) {
-				set_error(std::string("xrCreateSwapchain(eye ") + std::to_string(eye) + ") -> " +
-				          describe_result(r));
-				return false;
-			}
-
-			uint32_t image_count = 0;
-			r = xrEnumerateSwapchainImages(eye_swapchain[eye], 0, &image_count, nullptr);
-			if (XR_FAILED(r) || image_count == 0 || image_count > kMaxSwapchainImages) {
-				set_error("unexpected swapchain image count");
-				return false;
-			}
-			std::vector<XrSwapchainImageOpenGLESKHR> images(image_count,
-			                                               {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-			r = xrEnumerateSwapchainImages(eye_swapchain[eye], image_count, &image_count,
-			                               reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
-			if (XR_FAILED(r)) {
-				set_error(std::string("xrEnumerateSwapchainImages -> ") + describe_result(r));
-				return false;
-			}
-			eye_textures[eye].clear();
-			for (uint32_t i = 0; i < image_count; ++i) {
-				eye_textures[eye].push_back(images[i].image);
-			}
-			eye_width[eye].store(width);
-			eye_height[eye].store(height);
-			LOGI("swapchain eye%d %dx%d format=0x%llx images=%u", eye, width, height,
-			     static_cast<long long>(chosen), image_count);
+		// One quad layer carries the whole desktop for both eyes: the runtime places it
+		// and projects it per eye, so this client never builds a view or projection
+		// matrix. That is what PiliPlus and the earlier working BoxScreen build did.
+		//
+		// The requested size is the virtual display, not the sampling buffer. A quad
+		// layer is split between the eyes, so a 1920-wide buffer leaves each eye under
+		// 1000 px and text dissolves -- exactly the sharpness complaint against the
+		// first working build. Scale the buffer up while keeping the display aspect
+		// exactly, because quad.size below is derived from that same aspect: a mismatch
+		// would stretch the desktop instead of merely softening it.
+		int width = requested_width.load();
+		int height = requested_height.load();
+		if (width <= 0 || height <= 0) {
+			width = 1920;
+			height = 1080;
 		}
+		const int kQuadScale = 2;
+		width *= kQuadScale;
+		height *= kQuadScale;
+
+		// Clamp, then restore the aspect from the shrunken axis so the panel is never
+		// stretched by the runtime's maximum swapchain size.
+		const int max_w = max_swapchain_width.load();
+		const int max_h = max_swapchain_height.load();
+		const float aspect = static_cast<float>(width) / static_cast<float>(height);
+		if (max_w > 0 && width > max_w) {
+			width = max_w;
+			height = static_cast<int>(width / aspect);
+		}
+		if (max_h > 0 && height > max_h) {
+			height = max_h;
+			width = static_cast<int>(height * aspect);
+		}
+
+		XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+		sci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		sci.format = chosen;
+		sci.sampleCount = 1;
+		sci.width = static_cast<uint32_t>(width);
+		sci.height = static_cast<uint32_t>(height);
+		sci.faceCount = 1;
+		sci.arraySize = 1;
+		sci.mipCount = 1;
+		r = xrCreateSwapchain(session, &sci, &quad_swapchain);
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrCreateSwapchain(quad) -> ") + describe_result(r));
+			return false;
+		}
+
+		uint32_t image_count = 0;
+		r = xrEnumerateSwapchainImages(quad_swapchain, 0, &image_count, nullptr);
+		if (XR_FAILED(r) || image_count == 0 || image_count > kMaxSwapchainImages) {
+			set_error("unexpected swapchain image count");
+			return false;
+		}
+		std::vector<XrSwapchainImageOpenGLESKHR> images(image_count,
+		                                               {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+		r = xrEnumerateSwapchainImages(quad_swapchain, image_count, &image_count,
+		                               reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
+		if (XR_FAILED(r)) {
+			set_error(std::string("xrEnumerateSwapchainImages -> ") + describe_result(r));
+			return false;
+		}
+		quad_textures.clear();
+		for (uint32_t i = 0; i < image_count; ++i) {
+			quad_textures.push_back(images[i].image);
+		}
+		quad_width.store(width);
+		quad_height.store(height);
+		LOGI("swapchain quad %dx%d format=0x%llx images=%u", width, height,
+		     static_cast<long long>(chosen), image_count);
 		return true;
 	}
 
@@ -1134,7 +1015,6 @@ private:
 		}
 		uniform_texture = glGetUniformLocation(program, "uTex");
 		uniform_tex_matrix = glGetUniformLocation(program, "uTexMatrix");
-		uniform_mvp = glGetUniformLocation(program, "uMvp");
 
 		glGenVertexArrays(1, &vao);
 		glBindVertexArray(vao);
@@ -1206,16 +1086,10 @@ private:
 
 
 			bool rendered = false;
-			XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-			XrCompositionLayerProjectionView projection_views[2] = {
-			    {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
-			    {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
-			};
-			uint32_t rendered_eye_index[2] = {0, 0};
+			XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
 
 			if (frame_state.shouldRender) {
-				rendered = render_frame(env, frame_state.predictedDisplayTime, projection, projection_views,
-				                        rendered_eye_index);
+				rendered = render_quad_frame(env, quad);
 			}
 
 			const XrCompositionLayerBaseHeader *layers[1] = {nullptr};
@@ -1225,7 +1099,7 @@ private:
 			end_info.layerCount = 0;
 			end_info.layers = layers;
 			if (rendered) {
-				layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&projection);
+				layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&quad);
 				end_info.layerCount = 1;
 			}
 
@@ -1288,128 +1162,47 @@ private:
 	}
 
 	/**
-	 * Locates both eye views and renders the world-locked screen into each eye's
-	 * swapchain, filling in the projection layer for xrEndFrame.
-	 */
-	bool
-	render_frame(JNIEnv *env,
-	             XrTime display_time,
-	             XrCompositionLayerProjection &projection,
-	             XrCompositionLayerProjectionView projection_views[2],
-	             uint32_t rendered_eye_index[2])
-	{
-		XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
-		locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-		locate.displayTime = display_time;
-		locate.space = app_space;
-
-		XrViewState view_state{XR_TYPE_VIEW_STATE};
-		XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
-		uint32_t view_count = 0;
-		const XrResult locate_result = xrLocateViews(session, &locate, &view_state, 2, &view_count, views);
-		if (XR_FAILED(locate_result) || view_count < 2) {
-			// Skip this frame rather than submit a projection layer without valid
-			// per-eye poses; the runtime rejects the latter.
-			return false;
-		}
-		if ((view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) == 0) {
-			return false;
-		}
-
-		float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-		const bool have_source = pull_source_frame(env, transform);
-
-		// One line per second: whether the desktop texture actually arrived this frame,
-		// and the source surface size the compositor is feeding. A missing source keeps
-		// the eye buffers at their clear colour, which looks exactly like a dead panel.
-		static int64_t last_source_log_ns = 0;
-		static int source_ok_count = 0;
-		static int source_bad_count = 0;
-		if (have_source) {
-			++source_ok_count;
-		} else {
-			++source_bad_count;
-		}
-		const int64_t source_now_ns = now_ns();
-		if (source_now_ns - last_source_log_ns >= 1000000000LL) {
-			last_source_log_ns = source_now_ns;
-			LOGI("source frame: have=%d ok=%d bad=%d transform=[%.2f %.2f %.2f]", have_source ? 1 : 0,
-			     source_ok_count, source_bad_count, transform[0], transform[5], transform[13]);
-		}
-
-		bool ok = true;
-		bool held[2] = {false, false};
-		for (int eye = 0; eye < 2; ++eye) {
-			if (!render_eye(env, eye, views[eye], transform, have_source, rendered_eye_index[eye])) {
-				ok = false;
-				break;
-			}
-			held[eye] = true;
-			projection_views[eye].pose = views[eye].pose;
-			projection_views[eye].fov = views[eye].fov;
-			projection_views[eye].subImage.swapchain = eye_swapchain[eye];
-			projection_views[eye].subImage.imageRect.offset = {0, 0};
-			projection_views[eye].subImage.imageRect.extent = {eye_width[eye].load(),
-			                                                  eye_height[eye].load()};
-			projection_views[eye].subImage.imageArrayIndex = 0;
-		}
-
-		// Release exactly the images this call still holds. render_eye released its
-		// own image if it failed, so a failed eye must not be released again here --
-		// releasing an image that was never acquired is a call-order error.
-		for (int eye = 0; eye < 2; ++eye) {
-			if (held[eye]) {
-				release_swapchain_image(eye);
-			}
-		}
-		if (!ok) {
-			return false;
-		}
-
-		projection.space = app_space;
-		projection.viewCount = 2;
-		projection.views = projection_views;
-		projection.layerFlags = 0;
-		return true;
-	}
-
-	/**
-	 * Draws one eye into its own swapchain image.
+	 * Fills the single quad swapchain with the desktop texture.
 	 *
-	 * Each eye gets the full virtual display, seen through that eye's own view and
-	 * projection matrices. This is what makes text resolve: the panel's native
-	 * per-eye resolution bounds the sampling, not a buffer halved between eyes.
+	 * <p>The quad layer does the placing: the runtime receives a pose, a size in metres
+	 * and one texture, then projects it for each eye with the headset's own optics. This
+	 * client therefore never builds a view or projection matrix -- the fault that made
+	 * the projection path render a black panel cannot occur here.
 	 */
 	bool
-	render_eye(JNIEnv *env, int eye, const XrView &view, const float transform[16], bool have_source,
-	           uint32_t &out_image_index)
+	render_quad_frame(JNIEnv *env, XrCompositionLayerQuad &quad)
 	{
 		uint32_t image_index = 0;
 		XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-		if (XR_FAILED(xrAcquireSwapchainImage(eye_swapchain[eye], &acquire, &image_index))) {
+		if (XR_FAILED(xrAcquireSwapchainImage(quad_swapchain, &acquire, &image_index))) {
 			return false;
 		}
 		XrSwapchainImageWaitInfo wait_image{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
 		wait_image.timeout = XR_INFINITE_DURATION;
-		// The image is acquired, so on any failure below the caller releases it --
-		// see the uniform release loop in render_frame. Releasing here as well would
-		// release the same image twice.
-		if (XR_FAILED(xrWaitSwapchainImage(eye_swapchain[eye], &wait_image))) {
+		// Acquired, so the caller releases it on every path below.
+		if (XR_FAILED(xrWaitSwapchainImage(quad_swapchain, &wait_image))) {
+			release_quad_image();
 			return false;
 		}
-		if (image_index >= eye_textures[eye].size()) {
+		if (image_index >= quad_textures.size()) {
+			release_quad_image();
 			return false;
 		}
 
-		const int w = eye_width[eye].load();
-		const int h = eye_height[eye].load();
+		const int w = quad_width.load();
+		const int h = quad_height.load();
+
+		float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+		const bool have_source = pull_source_frame(env, transform);
+		log_source_health(have_source, transform);
 
 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-		                       eye_textures[eye][image_index], 0);
+		                       quad_textures[image_index], 0);
 		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-			LOGE("the swapchain image is not framebuffer complete (eye %d)", eye);
+			LOGE("the quad swapchain image is not framebuffer complete");
 			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			release_quad_image();
 			return false;
 		}
 
@@ -1418,17 +1211,11 @@ private:
 		glClear(GL_COLOR_BUFFER_BIT);
 
 		if (have_source) {
-			const Mat4 view_mat = mat4_view_from_pose(view.pose);
-			const Mat4 proj_mat = mat4_projection_from_fov(view.fov, kNearZ, kFarZ);
-			const Mat4 model_mat = build_screen_model(view);
-			const Mat4 mvp = mat4_mul(mat4_mul(proj_mat, view_mat), model_mat);
-
 			glUseProgram(program);
 			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_EXTERNAL_OES, source_texture.load());
 			glUniform1i(uniform_texture, 0);
 			glUniformMatrix4fv(uniform_tex_matrix, 1, GL_FALSE, transform);
-			glUniformMatrix4fv(uniform_mvp, 1, GL_FALSE, mvp.m);
 			glBindVertexArray(vao);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 			glBindVertexArray(0);
@@ -1436,65 +1223,66 @@ private:
 		}
 
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		out_image_index = image_index;
+		glFinish();
+
+		build_quad_layer(quad);
+		release_quad_image();
 		return true;
 	}
 
-	/**
-	 * Model matrix for the world-locked panel in the app reference space.
-	 *
-	 * The quad is centred on the origin facing +Z toward the viewer, offset by the
-	 * screen pose. a view is unused here but keeps the call site parallel with the
-	 * per-eye code above.
-	 */
-	Mat4
-	build_screen_model(const XrView &view) const
-	{
-		(void)view;
-		const float yaw = screen_yaw_deg.load() * 3.14159265358979f / 180.0f;
-		const float half = yaw * 0.5f;
-
-		Mat4 out{};
-		const float c = std::cos(half);
-		const float s = std::sin(half);
-		// Rotation about Y by yaw.
-		const float r00 = c;
-		const float r02 = s;
-		const float r20 = -s;
-		const float r22 = c;
-
-		const float sx = screen_width_m.load() * 0.5f;
-		const float sy = screen_height_m.load() * 0.5f;
-		const float dist = -screen_distance_m.load();
-		const float offy = kVerticalOffsetM;
-
-		// model = T(0, offy, dist) * R_y(yaw) * S(halfWidth, halfHeight, 1)
-		// Column 0/1 are the rotated X/Y axes scaled by half-extent; column 2 is
-		// the unit Z axis (the quad is flat, so Z needs no scale).
-		out.m[0] = r00 * sx;
-		out.m[1] = 0.0f;
-		out.m[2] = r20 * sx;
-		out.m[3] = 0.0f;
-		out.m[4] = 0.0f;
-		out.m[5] = sy;
-		out.m[6] = 0.0f;
-		out.m[7] = 0.0f;
-		out.m[8] = r02;
-		out.m[9] = 0.0f;
-		out.m[10] = r22;
-		out.m[11] = 0.0f;
-		out.m[12] = 0.0f;
-		out.m[13] = offy;
-		out.m[14] = dist;
-		out.m[15] = 1.0f;
-		return out;
-	}
-
 	void
-	release_swapchain_image(int eye)
+	release_quad_image()
 	{
 		XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-		xrReleaseSwapchainImage(eye_swapchain[eye], &release);
+		xrReleaseSwapchainImage(quad_swapchain, &release);
+	}
+
+	/** Places the panel in app space and hands the texture to the runtime. */
+	void
+	build_quad_layer(XrCompositionLayerQuad &quad) const
+	{
+		XrPosef pose{};
+		const float yaw = screen_yaw_deg.load() * 3.14159265358979f / 180.0f;
+		if (std::fabs(yaw) > 1e-4f) {
+			pose.orientation.y = std::sin(yaw * 0.5f);
+			pose.orientation.w = std::cos(yaw * 0.5f);
+		} else {
+			pose.orientation.w = 1.0f;
+		}
+		pose.position.z = -screen_distance_m.load();
+		// Drop the centre slightly below the eye line: reading comfort peaks when the
+		// top quarter of the panel sits at or just under eye height.
+		pose.position.y = kVerticalOffsetM;
+
+		quad.layerFlags = 0;
+		quad.space = app_space;
+		quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		quad.subImage.swapchain = quad_swapchain;
+		quad.subImage.imageRect.offset = {0, 0};
+		quad.subImage.imageRect.extent = {quad_width.load(), quad_height.load()};
+		quad.subImage.imageArrayIndex = 0;
+		quad.pose = pose;
+		quad.size = {screen_width_m.load(), screen_height_m.load()};
+	}
+
+	/** One line per second on whether the desktop texture arrived. */
+	void
+	log_source_health(bool have_source, const float transform[16])
+	{
+		static int64_t last_log_ns = 0;
+		static int ok_count = 0;
+		static int bad_count = 0;
+		if (have_source) {
+			++ok_count;
+		} else {
+			++bad_count;
+		}
+		const int64_t now = now_ns();
+		if (now - last_log_ns >= 1000000000LL) {
+			last_log_ns = now;
+			LOGI("source frame: have=%d ok=%d bad=%d transform=[%.2f %.2f]",
+			     have_source ? 1 : 0, ok_count, bad_count, transform[0], transform[5]);
+		}
 	}
 
 	bool
@@ -1601,9 +1389,9 @@ private:
 			eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
 		}
 		for (int eye = 0; eye < 2; ++eye) {
-			if (eye_swapchain[eye] != XR_NULL_HANDLE) {
-				xrDestroySwapchain(eye_swapchain[eye]);
-				eye_swapchain[eye] = XR_NULL_HANDLE;
+			if (quad_swapchain != XR_NULL_HANDLE) {
+				xrDestroySwapchain(quad_swapchain);
+				quad_swapchain = XR_NULL_HANDLE;
 			}
 		}
 		if (head_space != XR_NULL_HANDLE) {
@@ -1668,8 +1456,10 @@ private:
 
 	std::atomic<GLuint> source_texture{0};
 	/** Per-eye render target size; the runtime recommends these from the panel. */
-	std::atomic<int> eye_width[2] = {{0}, {0}};
-	std::atomic<int> eye_height[2] = {{0}, {0}};
+	// Recommeded per-eye sizes, kept for logging only: the quad buffer below is what
+	// actually gets sampled.
+	std::atomic<int> recommended_eye_width[2] = {{0}, {0}};
+	std::atomic<int> recommended_eye_height[2] = {{0}, {0}};
 	std::atomic<int> requested_width{1920};
 	std::atomic<int> requested_height{1080};
 	std::atomic<int> max_swapchain_width{0};
@@ -1684,8 +1474,6 @@ private:
 
 	// Near/far bounds for the projection matrix. The panel sits at 1.2-4 m, so a
 	// narrow range keeps depth precision high without clipping the screen.
-	static constexpr float kNearZ = 0.05f;
-	static constexpr float kFarZ = 100.0f;
 
 	std::atomic<long long> frames_rendered{0};
 	std::atomic<int64_t> last_frame_log_ns{0};
@@ -1699,9 +1487,11 @@ private:
 	XrSpace head_space = XR_NULL_HANDLE;
 	/** Pose of app_space inside the LOCAL reference space; identity until a recenter. */
 	XrPosef app_space_in_local = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
-	XrSwapchain eye_swapchain[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+	XrSwapchain quad_swapchain = XR_NULL_HANDLE;
 	XrReferenceSpaceType reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
-	std::vector<GLuint> eye_textures[2];
+	std::vector<GLuint> quad_textures;
+	std::atomic<int> quad_width{0};
+	std::atomic<int> quad_height{0};
 	PFN_xrGetOpenGLESGraphicsRequirementsKHR fn_get_gles_requirements = nullptr;
 
 	EGLDisplay egl_display = EGL_NO_DISPLAY;
@@ -1715,7 +1505,6 @@ private:
 	GLuint fbo = 0;
 	GLint uniform_texture = -1;
 	GLint uniform_tex_matrix = -1;
-	GLint uniform_mvp = -1;
 
 	// The reported size is only valid once init_swapchain ran.
 	std::atomic<bool> size_valid{false};

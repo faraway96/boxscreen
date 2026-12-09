@@ -103,32 +103,6 @@ OpenXR 后端 + JNI，模块：
 
 ---
 
-## 5. 方案 B：Monado desk 捕获（搁置/可选，详细）
-
-> 旧路线：Monado 建公共 desk 虚拟屏捕获 BoxScreen 桌面。**已被 Route 1 取代**（违背内核纯净），代码保留作通用能力参考，可回退。已去品牌化（BoxScreen→MonoDesk）。
-
-### 5.1 改 `ICv10PocketXrDisplay.aidl`（+4）
-`MODE_MONO_DESK=5`；`startDesk(in Surface, IBinder life, int w, int h, int dpi)=6`（既有事务号 1–5 不变）。
-
-### 5.2 改 `Cv10PocketXrDisplayService.java`（+59）
-`DESK_DISPLAY_NAME="Monado CV10 Desk"`；`startDesk()`（verifyCaller/Android14+/参数校验/单会话/Lease+linkToDeath/createDisplay，**不代拉活动**）；`createDisplay` 加 dpi 重载（旧签名委托 DENSITY_DPI）。
-
-### 5.3 改 `Cv10PocketXrTransport.kt`（+53）
-`startDesk()`：复用 Shizuku 绑定，调 service.startDesk。
-
-### 5.4 改 `cv10_spatial_launcher.cpp`（+58/−12）
-Launcher 加 `desk_mono` 成员+构造参数（desk_width/height）；捕获尺寸=桌面 W×H；渲染块单色全图 imageRect（双眼同图，`desk_mono?0:eye*rect_x`）；`run_launcher` 加 desk 参数；新 JNI `Cv10MonoDeskRenderer_nativeRun`；既有两 JNI 入口传 desk=0,0（**Pocket 路径逐字节等价**）。
-
-### 5.5 新增 `Cv10MonoDeskRenderer.kt`（136）
-克隆 Capture 的 JNI 方法签名（startCapture/startStreamCapture/updateCapture/latchCaptureTimestamp/stopCapture），去 CVP 姿态管道。
-
-### 5.6 新增 `Cv10MonoDeskActivity.kt`（261）
-分辨率/DPI/世界锁定/启停/回正 UI + Shizuku/USB 接线（**L3 外壳混入 L2，技术债**）。
-
-### 5.7 改 `AndroidManifest.xml`（+6）
-注册 desk 活动（exported=true）。
-
----
 
 ## 6. 构建与验证
 
@@ -202,11 +176,18 @@ Route 1 用 Monado 发布版 rc.14，无需构建 Monado。
 - 接线：`MainActivity.java` setGlassesMode/createGlassesVirtualDisplay/服务回调
 - 构建：`app/build.gradle` + `cpp/CMakeLists.txt`
 
-**Monado desk（搁置）**
-- 契约：`ICv10PocketXrDisplay.aidl` startDesk
-- 服务：`Cv10PocketXrDisplayService.java` startDesk/DESK_DISPLAY_NAME
-- native：`cv10_spatial_launcher.cpp` desk_mono + Cv10MonoDeskRenderer_nativeRun
-- 渲染器/活动：`Cv10MonoDeskRenderer.kt` / `Cv10MonoDeskActivity.kt`
+12.9 审查意见更新：
+🔴 头号问题（会黑屏）
+carrier 桌面覆盖层用 quad 层，但没启用 XR_KHR_composition_layer_quad 扩展。
+xr_glasses.cpp:1365 用 XrCompositionLayerQuad，但实例只启用 2 个扩展（opengl_es_enable + android_create_instance，:753）；
+OpenXR 规范：提交 quad 层必须启用该扩展，否则 xrEndFrame 返回 XR_ERROR_LAYER_INVALID；
+carrier 默认开启（MainActivity:2596）→ 每帧带非法 quad 层 → 整帧（含应用画面）提交失败 → 黑屏；
+雪上加霜：Monado CV10 实测扩展清单根本没有 quad 层 → 即使启用也可能不支持。
+修复：启用扩展+校验运行时支持；不支持就把 carrier 改用投影层；carrier 失败时降级为仅应用层，别拖垮整帧。
+🟠 其他问题
+交换链图像泄漏（:1473-1501）：eye0 渲染成功、eye1 失败时，eye0 已 acquire 的图像没 release → 图像耗尽后卡死；
+recenter 强制位置有效（:1680）：CV10 默认 3DoF 位置不 TRACKED → 回正可能被跳过，应只取 yaw；
+每帧无条件 updateTexImage（轻微）；无 CF20 输入（同我们 P1）。
 
 **交付物**
 - 代码包：`boxscreen-route1.tar.gz`（已 WeLink 推送）

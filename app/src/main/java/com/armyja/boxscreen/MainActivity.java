@@ -473,6 +473,11 @@ public final class MainActivity extends Activity {
     private int landscapeDensityDpi = 250;
     private int portraitDensityDpi = 250;
     private boolean densityInitialized;
+    /**
+     * True once the wearer has moved the dpi slider. Glasses mode then keeps that value
+     * instead of imposing the resolution-matched default on every start.
+     */
+    private boolean densityChosenByUser;
     private volatile int virtualDisplayId = -1;
     private boolean captureBlockedDisplay;
     private int transitionFramesRemaining;
@@ -2136,6 +2141,9 @@ public final class MainActivity extends Activity {
                     + " fromUser=" + fromUser);
         }
         densityInitialized = true;
+        // A slider move is an explicit choice; glasses mode must not overwrite it with the
+        // resolution-matched default on the next start.
+        if (fromUser) densityChosenByUser = true;
         int progress = (densityDpi - 140) / 10;
         getPreferences(MODE_PRIVATE).edit()
                 .putInt("virtual_density", densityDpi)
@@ -2527,18 +2535,23 @@ public final class MainActivity extends Activity {
             baseWidth = GLASSES_DEFAULT_WIDTH;
             baseHeight = GLASSES_DEFAULT_HEIGHT;
         }
-        // The density is stored per orientation and may hold a value chosen for an earlier
-        // resolution. Pin it to what the glasses resolution needs, otherwise the desktop is
-        // rendered at 3200 px wide but laid out as if it were 1920 and the UI shrinks.
-        if (seededSize) {
+        // A density saved for an earlier 1920 px desktop would lay the new 3200 px desktop
+        // out as if it were still 1920 and shrink the UI to a postage stamp, so the first
+        // glasses run after a resolution change uses the matching default. An explicit
+        // choice from the dpi slider is kept, because that is the control the wearer uses
+        // to trade visible content against glyph size.
+        if (seededSize && !densityChosenByUser) {
             densityDpi = GLASSES_DEFAULT_DPI;
             if (portraitMode) {
                 portraitDensityDpi = densityDpi;
             } else {
                 landscapeDensityDpi = densityDpi;
             }
-            Log.i(TAG, "glasses density pinned to " + densityDpi + " for "
+            Log.i(TAG, "glasses density defaulted to " + densityDpi + " for "
                     + baseWidth + "x" + baseHeight);
+        } else {
+            Log.i(TAG, "glasses density kept at " + densityDpi + " (user chosen="
+                    + densityChosenByUser + ")");
         }
         int width = portraitMode ? baseHeight : baseWidth;
         int height = portraitMode ? baseWidth : baseHeight;

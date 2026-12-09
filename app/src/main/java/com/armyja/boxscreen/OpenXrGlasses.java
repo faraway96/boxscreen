@@ -32,8 +32,6 @@ final class OpenXrGlasses {
     private long handle;
     private Surface sourceSurface;
     private SurfaceTexture sourceTexture;
-    private Surface carrierSurface;
-    private SurfaceTexture carrierTexture;
 
     private OpenXrGlasses() { }
 
@@ -81,37 +79,6 @@ final class OpenXrGlasses {
     /** Surface the virtual display must render into. Null when the session is down. */
     synchronized Surface sourceSurface() {
         return sourceSurface;
-    }
-
-    /**
-     * Surface used for the BoxScreen desktop overlay.
-     *
-     * <p>The native client draws this as a second composition layer so the desktop
-     * can sit in front of the app virtual screen. It is created lazily: a session that
-     * never shows the desktop never pays for the extra texture.
-     */
-    synchronized Surface carrierSurface() {
-        if (handle == 0L) return null;
-        if (carrierSurface != null && carrierSurface.isValid()) return carrierSurface;
-        SurfaceTexture texture;
-        try {
-            texture = nativeCarrierSurfaceTexture(handle);
-        } catch (Throwable t) {
-            Log.w(TAG, "carrier texture unavailable", t);
-            return null;
-        }
-        if (texture == null) return null;
-        carrierTexture = texture;
-        texture.setDefaultBufferSize(lastWidth > 0 ? lastWidth : 1920, lastHeight > 0 ? lastHeight : 1080);
-        carrierSurface = new Surface(texture);
-        Log.i(TAG, "glasses carrier surface ready");
-        return carrierSurface;
-    }
-
-    /** Enables or disables the desktop overlay layer. */
-    synchronized void setCarrierVisible(boolean visible) {
-        if (handle == 0L) return;
-        nativeSetCarrierVisible(handle, visible);
     }
 
     synchronized int sourceWidth() {
@@ -190,14 +157,6 @@ final class OpenXrGlasses {
             try { sourceTexture.release(); } catch (RuntimeException ignored) { }
             sourceTexture = null;
         }
-        if (carrierSurface != null) {
-            try { carrierSurface.release(); } catch (RuntimeException ignored) { }
-            carrierSurface = null;
-        }
-        if (carrierTexture != null) {
-            try { carrierTexture.release(); } catch (RuntimeException ignored) { }
-            carrierTexture = null;
-        }
     }
 
     private String lastErrorInternal;
@@ -207,8 +166,6 @@ final class OpenXrGlasses {
     private static native long nativeStart(Activity activity, int width, int height);
     private static native void nativeStop(long handle);
     private static native SurfaceTexture nativeSurfaceTexture(long handle);
-    private static native SurfaceTexture nativeCarrierSurfaceTexture(long handle);
-    private static native void nativeSetCarrierVisible(long handle, boolean visible);
     private static native void nativeSetScreen(long handle, float aspectRatio, float distanceMetres,
                                                float horizontalFovDeg, float yawDegrees);
     private static native void nativeRecenter(long handle);

@@ -3020,12 +3020,16 @@ public final class MainActivity extends Activity {
     }
 
     private void autoEnableMouseIfAvailable() {
-        if (autoMouseSuppressed || mouseBound || virtualDisplayId < 0 || displayService == null
-                || externalDisplay == null) return;
+        // Glasses mode has no Android external display: the panels are reached through the
+        // OpenXR runtime and application content lives on the nested app display. Requiring
+        // an external display here meant a connected mouse was never associated with the
+        // virtual display, so its cursor appeared on the phone screen instead.
+        final int target = activeAppDisplayId();
+        if (autoMouseSuppressed || mouseBound || target < 0 || displayService == null) return;
         String descriptor = findExternalMouseDescriptor();
         if (descriptor == null) return;
         try {
-            displayService.setMouseDisplay(descriptor, externalDisplay.getDisplayId());
+            displayService.setMouseDisplay(descriptor, target);
             boundMouseDescriptor = descriptor;
             mouseBound = true;
             if (mousePointerView != null) mousePointerView.setForwarding(true);

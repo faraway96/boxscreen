@@ -3128,13 +3128,23 @@ public final class MainActivity extends Activity {
      * {@link InputDevice#SOURCE_CURSOR}. Such a device was skipped entirely, so the glasses
      * had no mouse to route and its cursor stayed on the phone screen.
      */
+    /**
+     * {@code InputDevice.SOURCE_CURSOR}, which is hidden from the public SDK: MOUSE plus the
+     * pointer bit. A mask comparison has to require both bits; testing only the pointer bit
+     * matches every device that carries the BUTTON class, keyboards included.
+     */
+    private static final int kSourceCursorMask = 0x00002001;
+
     private String findExternalMouseDescriptor() {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
             if (device == null || device.isVirtual()) continue;
             // SOURCE_CURSOR is hidden from the public SDK, so it is spelled out here.
+            // Masking with != 0 would match anything carrying the BUTTON bit (a keyboard
+            // does), so require the whole source the way supportsSource does.
+            final int sources = device.getSources();
             final boolean points = device.supportsSource(InputDevice.SOURCE_MOUSE)
-                    || (device.getSources() & 0x00002001) != 0;
+                    || (sources & kSourceCursorMask) == kSourceCursorMask;
             if (!points) continue;
             String descriptor = device.getDescriptor();
             if (descriptor != null && !descriptor.isEmpty()) return descriptor;

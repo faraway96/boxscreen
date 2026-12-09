@@ -446,6 +446,12 @@ public final class MainActivity extends Activity {
     private static final int GLASSES_DEFAULT_WIDTH = 1920;
     private static final int GLASSES_DEFAULT_HEIGHT = 1080;
     private static final int GLASSES_DEFAULT_DPI = 320;
+    /**
+     * Name prefix of both virtual displays glasses mode creates. The display listener uses it
+     * to tell our own screens apart from a real monitor, because every one of them carries
+     * {@link Display#FLAG_PRESENTATION} just like a monitor does.
+     */
+    private static final String GLASSES_DISPLAY_NAME_PREFIX = "BoxScreen Glasses";
     private InputManager inputManager;
     private volatile boolean gamepadClearPending;
     private Display externalDisplay;
@@ -691,11 +697,19 @@ public final class MainActivity extends Activity {
         @Override public void onDisplayAdded(int displayId) {
             externalDisplay = findExternalDisplay();
             if (monitorView != null) updateMonitorLabel();
-            if (reconnectOutputAfterDisplayChange) scheduleExternalDisplayRecovery(0);
+            // Only a genuine external monitor may drive recovery. createSecondDisplay() adds
+            // one of our own glasses screens here, and recovering on that callback rebuilt
+            // the presentation, which created another screen, which recovered again.
+            if (reconnectOutputAfterDisplayChange && externalDisplay != null) {
+                scheduleExternalDisplayRecovery(0);
+            }
             syncGlassesModeWithConnection();
         }
         @Override public void onDisplayRemoved(int displayId) {
-            if (displayId == (externalDisplay == null ? -1 : externalDisplay.getDisplayId())) {
+            // Glasses mode tears its own virtual displays down on purpose; treating those
+            // removals as a monitor disconnect would start a recovery into a stopped client.
+            if (displayId != virtualDisplayId && displayId != appDisplayId
+                    && displayId == (externalDisplay == null ? -1 : externalDisplay.getDisplayId())) {
                 beginExternalDisplayRecovery();
             }
             externalDisplay = findExternalDisplay();
@@ -705,6 +719,12 @@ public final class MainActivity extends Activity {
         @Override public void onDisplayChanged(int displayId) {
             externalDisplay = findExternalDisplay();
             if (monitorView != null) updateMonitorLabel();
+            // Our own virtual displays resize on their own schedule; only a real monitor
+            // changing mode should drive the external-output recovery path.
+            if (displayId == virtualDisplayId || displayId == appDisplayId) {
+                if (presentation != null) updateOutputLayout();
+                return;
+            }
             if (reconnectOutputAfterDisplayChange) {
                 scheduleExternalDisplayRecovery(DISPLAY_RECOVERY_DELAY_MS);
             } else if (presentation != null && externalDisplay != null
@@ -8532,9 +8552,17 @@ public final class MainActivity extends Activity {
         if (displayManager == null) return null;
         Display best = null;
         for (Display display : displayManager.getDisplays()) {
+            // Every virtual display this app creates carries FLAG_PRESENTATION, so the flag
+            // alone cannot separate our own glasses screens from a real monitor. The app
+            // display was not yet recorded in appDisplayId when its onDisplayAdded callback
+            // arrived, so it looked like a reconnected monitor: that recreated the
+            // presentation, which recreated the app display, and the two chased each other
+            // forever. Filtering by name closes the loop regardless of callback ordering.
             if (display.getDisplayId() == Display.DEFAULT_DISPLAY
                     || display.getDisplayId() == virtualDisplayId
+                    || display.getDisplayId() == appDisplayId
                     || display.getDisplayId() == externalDisplayBeforeGlasses
+                    || isGlassesVirtualDisplay(display)
                     || (display.getFlags() & Display.FLAG_PRESENTATION) == 0) continue;
             if (isBuiltInPanel(display)) continue;
             if (best == null || display.getMode().getPhysicalWidth() * display.getMode().getPhysicalHeight()
@@ -8603,6 +8631,13 @@ public final class MainActivity extends Activity {
             updateGlassesButton();
             status("眼镜已断开");
         }
+    }
+
+    /** True for the virtual displays this app creates while glasses mode is on. */
+    private boolean isGlassesVirtualDisplay(Display display) {
+        if (display == null) return false;
+        String name = display.getName();
+        return name != null && name.startsWith(GLASSES_DISPLAY_NAME_PREFIX);
     }
 
     private boolean isBuiltInPanel(Display display) {

@@ -442,10 +442,22 @@ public final class MainActivity extends Activity {
     private int densityRefreshGeneration;
 
     private DisplayManager displayManager;
-    /** Virtual-display size used when glasses mode runs without an external display. */
-    private static final int GLASSES_DEFAULT_WIDTH = 1920;
-    private static final int GLASSES_DEFAULT_HEIGHT = 1080;
-    private static final int GLASSES_DEFAULT_DPI = 320;
+    /**
+     * Virtual-display size used when glasses mode runs without an external display.
+     *
+     * <p>The CV10 panels are 3200x1600 for both eyes together, so each eye sees roughly
+     * 1600 px across. Rendering the desktop at 1920 px wide therefore shrank every glyph
+     * to about 0.83x before it ever reached the panel, and text never resolved. 3200 px
+     * makes one desktop pixel land on one panel pixel, which is the sharpest the optics
+     * can carry.
+     *
+     * <p>The density has to scale with the pixel count or the UI would shrink to a
+     * postage stamp: 1920 px ran at 250 dpi, which is 7.68 px per dpi, so 3200 px needs
+     * about 417 dpi to look the same size while being genuinely sharper.
+     */
+    private static final int GLASSES_DEFAULT_WIDTH = 3200;
+    private static final int GLASSES_DEFAULT_HEIGHT = 1800;
+    private static final int GLASSES_DEFAULT_DPI = 417;
     /**
      * Name prefix of both virtual displays glasses mode creates. The display listener uses it
      * to tell our own screens apart from a real monitor, because every one of them carries
@@ -2510,9 +2522,23 @@ public final class MainActivity extends Activity {
         // Glasses mode does not pass through showExternalOutput(), so the desktop size
         // has to be established here. Without it every coordinate below silently fell
         // back to 1920x1080 and the output view skipped its buffered path.
-        if (baseWidth <= 0 || baseHeight <= 0) {
+        final boolean seededSize = baseWidth <= 0 || baseHeight <= 0;
+        if (seededSize) {
             baseWidth = GLASSES_DEFAULT_WIDTH;
             baseHeight = GLASSES_DEFAULT_HEIGHT;
+        }
+        // The density is stored per orientation and may hold a value chosen for an earlier
+        // resolution. Pin it to what the glasses resolution needs, otherwise the desktop is
+        // rendered at 3200 px wide but laid out as if it were 1920 and the UI shrinks.
+        if (seededSize) {
+            densityDpi = GLASSES_DEFAULT_DPI;
+            if (portraitMode) {
+                portraitDensityDpi = densityDpi;
+            } else {
+                landscapeDensityDpi = densityDpi;
+            }
+            Log.i(TAG, "glasses density pinned to " + densityDpi + " for "
+                    + baseWidth + "x" + baseHeight);
         }
         int width = portraitMode ? baseHeight : baseWidth;
         int height = portraitMode ? baseWidth : baseHeight;

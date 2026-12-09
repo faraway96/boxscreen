@@ -915,21 +915,17 @@ private:
 		// and projects it per eye, so this client never builds a view or projection
 		// matrix. That is what PiliPlus and the earlier working BoxScreen build did.
 		//
-		// The requested size is the virtual display, not the sampling buffer. A quad
-		// layer is split between the eyes, so a 1920-wide buffer leaves each eye under
-		// 1000 px and text dissolves -- exactly the sharpness complaint against the
-		// first working build. Scale the buffer up while keeping the display aspect
-		// exactly, because quad.size below is derived from that same aspect: a mismatch
-		// would stretch the desktop instead of merely softening it.
+		// The buffer is exactly the virtual display size. It used to be scaled 2x here,
+		// which was pure waste: the source texture is whatever the virtual display
+		// rendered, so blowing the output up added no information and only pushed the
+		// buffer against the Vulkan surface limit (4096x4096). Sharpness comes from
+		// rendering the desktop larger in the first place, which the Java side now does.
 		int width = requested_width.load();
 		int height = requested_height.load();
 		if (width <= 0 || height <= 0) {
 			width = 1920;
 			height = 1080;
 		}
-		const int kQuadScale = 2;
-		width *= kQuadScale;
-		height *= kQuadScale;
 
 		// Clamp, then restore the aspect from the shrunken axis so the panel is never
 		// stretched by the runtime's maximum swapchain size.

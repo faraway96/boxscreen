@@ -83,6 +83,16 @@ android {
 
     signingConfigs {
         debug {
+            // A committed keystore keeps the debug signature stable across CI runs.
+            // Without it Gradle generates ~/.android/debug.keystore on each fresh
+            // runner, so every artifact gets a different certificate and
+            // "adb install -r" fails with INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+            // This password is the well-known debug one; the key is not a secret
+            // and must never be used for a release upload.
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
             v1SigningEnabled true
             v2SigningEnabled true
         }

@@ -5,6 +5,8 @@ local.properties
 *.iml
 *.jks
 *.keystore
+# Exception: the committed debug keystore that pins the debug signing identity
+!app/debug.keystore
 keystore.properties
 local-signing.properties
 # Release artifacts are attached to GitHub Releases, not committed

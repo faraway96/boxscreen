@@ -3034,8 +3034,12 @@ public final class MainActivity extends Activity {
         // an external display here meant a connected mouse was never associated with the
         // virtual display, so its cursor appeared on the phone screen instead.
         final int target = activeAppDisplayId();
-        if (autoMouseSuppressed || mouseBound || target < 0 || displayService == null) return;
         String descriptor = findExternalMouseDescriptor();
+        Log.i(TAG, "auto mouse check: suppressed=" + autoMouseSuppressed + " bound=" + mouseBound
+                + " target=" + target + " service=" + (displayService != null)
+                + " glasses=" + glassesMode + " appDisplay=" + appDisplayId
+                + " descriptor=" + (descriptor == null ? "none" : "found"));
+        if (autoMouseSuppressed || mouseBound || target < 0 || displayService == null) return;
         if (descriptor == null) return;
         try {
             displayService.setMouseDisplay(descriptor, target);
@@ -3116,10 +3120,22 @@ public final class MainActivity extends Activity {
         Log.i(TAG, "phone screen restored");
     }
 
+    /**
+     * Descriptor of the first real pointing device, or null when none is attached.
+     *
+     * <p>Checking {@link InputDevice#SOURCE_MOUSE} alone is not enough: a Bluetooth HID mouse
+     * reports {@code Classes: CURSOR | EXTERNAL} and may declare only
+     * {@link InputDevice#SOURCE_CURSOR}. Such a device was skipped entirely, so the glasses
+     * had no mouse to route and its cursor stayed on the phone screen.
+     */
     private String findExternalMouseDescriptor() {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
-            if (device == null || device.isVirtual() || !device.supportsSource(InputDevice.SOURCE_MOUSE)) continue;
+            if (device == null || device.isVirtual()) continue;
+            // SOURCE_CURSOR is hidden from the public SDK, so it is spelled out here.
+            final boolean points = device.supportsSource(InputDevice.SOURCE_MOUSE)
+                    || (device.getSources() & 0x00002001) != 0;
+            if (!points) continue;
             String descriptor = device.getDescriptor();
             if (descriptor != null && !descriptor.isEmpty()) return descriptor;
         }

@@ -275,7 +275,9 @@ mat4_projection_from_fov(const XrFovf &fov, float near_z, float far_z)
 
 	Mat4 out{};
 	out.m[0] = 2.0f / tan_width;
-	out.m[5] = 2.0f / tan_height;
+	// OpenXR swapchain images are top-left origin while GL clip space is +Y up, so the
+	// Y term is negated here. Flipping anywhere else would double-correct.
+	out.m[5] = -2.0f / tan_height;
 	out.m[8] = (tan_right + tan_left) / tan_width;
 	out.m[9] = (tan_up + tan_down) / tan_height;
 	out.m[10] = (far_z + near_z) / near_minus_far;
@@ -1308,15 +1310,13 @@ private:
 		const bool have_source = pull_source_frame(env, transform);
 
 		bool ok = true;
-		int acquired = 0;
+		bool held[2] = {false, false};
 		for (int eye = 0; eye < 2; ++eye) {
-			// render_eye acquires the image before anything can go wrong, so it counts
-			// as acquired either way and the release loop below covers both cases.
-			++acquired;
 			if (!render_eye(env, eye, views[eye], transform, have_source, rendered_eye_index[eye])) {
 				ok = false;
 				break;
 			}
+			held[eye] = true;
 			projection_views[eye].pose = views[eye].pose;
 			projection_views[eye].fov = views[eye].fov;
 			projection_views[eye].subImage.swapchain = eye_swapchain[eye];
@@ -1326,11 +1326,13 @@ private:
 			projection_views[eye].subImage.imageArrayIndex = 0;
 		}
 
-		// Release every image that was acquired, successful or not. Leaking the
-		// surviving eye's image on a partial failure drains the swapchain and stalls
-		// the loop for good.
-		for (int eye = 0; eye < acquired; ++eye) {
-			release_swapchain_image(eye);
+		// Release exactly the images this call still holds. render_eye released its
+		// own image if it failed, so a failed eye must not be released again here --
+		// releasing an image that was never acquired is a call-order error.
+		for (int eye = 0; eye < 2; ++eye) {
+			if (held[eye]) {
+				release_swapchain_image(eye);
+			}
 		}
 		if (!ok) {
 			return false;

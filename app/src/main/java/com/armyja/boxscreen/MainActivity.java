@@ -597,6 +597,12 @@ public final class MainActivity extends Activity {
      */
     private boolean glassesMode;
     private boolean glassesStarting;
+    /**
+     * Bumped on every glasses start/stop. A start callback compares against the value
+     * it captured, so a callback that lands after the wearer turned the mode off is
+     * discarded instead of reviving a session that was already stopped.
+     */
+    private int glassesGeneration;
     /** Automatic enter/leave on hotplug; cleared when the wearer turns glasses off. */
     private boolean glassesAutoEnter = true;
     /** Display applications render into while glasses mode is on, or -1. */
@@ -2202,7 +2208,6 @@ public final class MainActivity extends Activity {
         // A manual toggle records the wearer's intent: turning glasses mode off while
         // the headset is still plugged in must not be undone by the hotplug watcher.
         glassesAutoEnter = enabled || !cv10Connected();
-        if (glassesStarting) return;
         if (glassesMode == enabled) return;
         if (enabled) {
             enableGlassesMode();
@@ -2214,6 +2219,7 @@ public final class MainActivity extends Activity {
     private void enableGlassesMode() {
         if (glassesStarting) return;
         glassesStarting = true;
+        final int generation = ++glassesGeneration;
         externalDisplayBeforeGlasses = externalDisplay == null ? -1 : externalDisplay.getDisplayId();
         updateGlassesButton();
         showGlassesStatus("正在启动 OpenXR 会话…");
@@ -2254,6 +2260,12 @@ public final class MainActivity extends Activity {
             final boolean ok = started;
             final String failure = error;
             runOnUiThread(() -> {
+                if (generation != glassesGeneration) {
+                    // The wearer turned glasses mode off while the session was
+                    // starting; discard this result instead of reviving it.
+                    Log.i(TAG, "discarding a stale glasses start result");
+                    return;
+                }
                 glassesStarting = false;
                 if (!ok) {
                     glassesMode = false;
@@ -2282,6 +2294,8 @@ public final class MainActivity extends Activity {
     }
 
     private void disableGlassesMode() {
+        // Invalidate any in-flight start so its callback cannot turn the mode back on.
+        ++glassesGeneration;
         glassesMode = false;
         glassesStarting = false;
         glassesStatsHandler.removeCallbacks(glassesStatsTick);
@@ -2473,12 +2487,15 @@ public final class MainActivity extends Activity {
             status("眼镜模式没有可用的输出面");
             return;
         }
+        // Glasses mode does not pass through showExternalOutput(), so the desktop size
+        // has to be established here. Without it every coordinate below silently fell
+        // back to 1920x1080 and the output view skipped its buffered path.
+        if (baseWidth <= 0 || baseHeight <= 0) {
+            baseWidth = GLASSES_DEFAULT_WIDTH;
+            baseHeight = GLASSES_DEFAULT_HEIGHT;
+        }
         int width = portraitMode ? baseHeight : baseWidth;
         int height = portraitMode ? baseWidth : baseHeight;
-        if (width <= 0 || height <= 0) {
-            width = GLASSES_DEFAULT_WIDTH;
-            height = GLASSES_DEFAULT_HEIGHT;
-        }
         try {
             // Two displays, mirroring the real-monitor layout:
             //   monitor  - the OpenXR surface, where the desktop Presentation draws
@@ -2559,6 +2576,12 @@ public final class MainActivity extends Activity {
     }
 
     private void stopGlassesVirtualDisplay() {
+        // Tear down inner-first: the application display consumes the desktop's
+        // SurfaceView, so it has to go before that surface is released. Releasing the
+        // surface first leaves a live display writing into a dead buffer.
+        if (displayService != null && appDisplayId >= 0) {
+            try { displayService.releaseSecondDisplay(); } catch (RemoteException ignored) { }
+        }
         appDisplayId = -1;
         if (presentation != null) {
             try { presentation.dismiss(); } catch (RuntimeException ignored) { }
@@ -2569,13 +2592,14 @@ public final class MainActivity extends Activity {
             outputSurface = null;
         }
         mousePointerView = null;
-        if (displayService != null) {
-            try { displayService.releaseSecondDisplay(); } catch (RemoteException ignored) { }
-            if (virtualDisplayId >= 0) {
-                try { displayService.releaseDisplay(); } catch (RemoteException ignored) { }
-            }
+        if (displayService != null && virtualDisplayId >= 0) {
+            try { displayService.releaseDisplay(); } catch (RemoteException ignored) { }
         }
         virtualDisplayId = -1;
+        // Hand ownership back: onDestroy only stops glasses mode when it owns output,
+        // so leaving this set would keep the OpenXR session alive until process death.
+        if (outputOwner == this) outputOwner = null;
+        updateMouseRouteButton();
     }
 
     /**
@@ -2729,7 +2753,11 @@ public final class MainActivity extends Activity {
      *               {@link MotionEvent#ACTION_UP}
      */
     boolean injectGlassesPointer(float x, float y, int action) {
-        if (!glassesMode || virtualDisplayId < 0 || displayService == null) return false;
+        // Target the display applications actually live on; the desktop display only
+        // holds the Presentation and rejects input aimed at app windows.
+        if (!glassesMode || displayService == null) return false;
+        final int targetDisplay = activeAppDisplayId();
+        if (targetDisplay < 0) return false;
         int width = portraitMode ? baseHeight : baseWidth;
         int height = portraitMode ? baseWidth : baseHeight;
         if (width <= 0 || height <= 0) {
@@ -2743,7 +2771,7 @@ public final class MainActivity extends Activity {
         MotionEvent event = MotionEvent.obtain(glassesPointerDownTime, now, action, px, py, 0);
         try {
             event.setSource(InputDevice.SOURCE_MOUSE);
-            return displayService.injectInputEvent(event, virtualDisplayId);
+            return displayService.injectInputEvent(event, targetDisplay);
         } catch (RemoteException | RuntimeException e) {
             Log.w(TAG, "pointer injection failed", e);
             return false;
@@ -8475,7 +8503,14 @@ public final class MainActivity extends Activity {
 
     private void launchPendingApp() {
         if (pendingLaunchPackage == null || pendingLaunchActivity == null
-                || displayService == null || activeAppDisplayId() < 0) return;
+                || displayService == null) return;
+        // Glasses mode needs the nested app display; queue until it exists rather than
+        // launching onto the desktop display where the Presentation would cover it.
+        if (glassesMode && appDisplayId < 0) {
+            Log.i(TAG, "pending launch waits for the glasses app display");
+            return;
+        }
+        if (!glassesMode && virtualDisplayId < 0) return;
         String packageName = pendingLaunchPackage;
         String activityName = pendingLaunchActivity;
         pendingLaunchPackage = null;

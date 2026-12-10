@@ -1430,10 +1430,12 @@ return {0.0f, 0.0f, 0.0f};
 			std::lock_guard<std::mutex> lock(pointer_mutex);
 			pointer_u = u;
 			pointer_v = v;
-			pointer_visible = visible || pointer_visible;
-			if (click || back || menu) {
-				pointer_visible = true;
-			}
+			// Visibility is a level, not a latch. Latching it meant the Java side could
+			// never learn that the aim was lost, so it kept drawing a pointer from the
+			// last known u/v forever -- a stale cursor looked exactly like a frozen one.
+			// A button press still shows the cursor even with no aim, so a click is
+			// never silently swallowed.
+			pointer_visible = visible || click || back || menu;
 			pointer_click = click;
 			pointer_back = back;
 			pointer_menu = menu;
@@ -2159,12 +2161,22 @@ return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
 };
 
 std::mutex g_client_mutex;
-std::unique_ptr<GlassesClient> g_client;
+std::shared_ptr<GlassesClient> g_client;
 
-GlassesClient *
+/**
+ * Snapshot of the live client, or nullptr.
+ *
+ * <p>Returns a shared_ptr on purpose: holding the mutex only for the copy protects
+ * the pointer value, not the object. nativeStop() moves the client out under the
+ * mutex and then runs stop() + the destructor outside it, so any caller that kept a
+ * raw pointer could use the object after it was freed. Callers now keep this
+ * snapshot alive for as long as they touch the client.
+ */
+std::shared_ptr<GlassesClient>
 current_client()
 {
-	return g_client.get();
+	std::lock_guard<std::mutex> lock(g_client_mutex);
+	return g_client;
 }
 
 } // namespace
@@ -2182,25 +2194,33 @@ JNIEXPORT jlong JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeStart(JNIEnv *env, jclass, jobject activity, jint width,
                                                     jint height)
 {
-	std::lock_guard<std::mutex> lock(g_client_mutex);
-	if (g_client != nullptr) {
-		set_error("an OpenXR glasses session is already running");
-		return 0;
+	// The already-running check and the publish are separate critical sections: start()
+	// blocks for up to 30 s waiting on the render thread, and holding g_client_mutex
+	// across that would stall every other JNI entry point for the whole startup.
+	{
+		std::lock_guard<std::mutex> lock(g_client_mutex);
+		if (g_client != nullptr) {
+			set_error("an OpenXR glasses session is already running");
+			return 0;
+		}
 	}
-	auto client = std::make_unique<GlassesClient>();
+	auto client = std::make_shared<GlassesClient>();
 	client->set_requested_size(width, height);
 	if (!client->start(env, activity)) {
 		client->stop();
 		return 0;
 	}
-	g_client = std::move(client);
+	{
+		std::lock_guard<std::mutex> lock(g_client_mutex);
+		g_client = client;
+	}
 	return 1;
 }
 
 JNIEXPORT void JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeStop(JNIEnv *, jclass, jlong)
 {
-	std::unique_ptr<GlassesClient> client;
+	std::shared_ptr<GlassesClient> client;
 	{
 		std::lock_guard<std::mutex> lock(g_client_mutex);
 		client = std::move(g_client);
@@ -2213,14 +2233,14 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeStop(JNIEnv *, jclass, jlong)
 JNIEXPORT jint JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeSourceTexture(JNIEnv *, jclass, jlong)
 {
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	return client == nullptr ? 0 : static_cast<jint>(client->source_texture_id());
 }
 
 JNIEXPORT jobject JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeSurfaceTexture(JNIEnv *env, jclass, jlong)
 {
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	jobject texture = client == nullptr ? nullptr : client->surface_texture_ref();
 	return texture == nullptr ? nullptr : env->NewLocalRef(texture);
 }
@@ -2230,7 +2250,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeSetScreen(JNIEnv *, jclass, jlong,
                                                         jfloat distance_m, jfloat horizontal_fov_deg,
                                                         jfloat yaw_deg)
 {
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	if (client != nullptr) {
 		client->set_screen(aspect_ratio, distance_m, horizontal_fov_deg, yaw_deg);
 	}
@@ -2239,7 +2259,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeSetScreen(JNIEnv *, jclass, jlong,
 JNIEXPORT void JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeRecenter(JNIEnv *, jclass, jlong)
 {
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	if (client != nullptr) {
 		client->request_recenter();
 	}
@@ -2262,11 +2282,11 @@ return nullptr;
 }
 float values[6] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
 (void)handle;
-// Hold the same monitor nativeStop() takes: it moves g_client out and then frees
-// the object on the render thread, so an unlocked read could touch freed memory.
+// current_client() now returns a shared_ptr, which keeps the client alive for the
+// duration of this call even if nativeStop() runs concurrently. Holding
+// g_client_mutex here as well would self-deadlock, since current_client() takes it.
 {
-std::lock_guard<std::mutex> lock(g_client_mutex);
-GlassesClient *client = current_client();
+std::shared_ptr<GlassesClient> client = current_client();
 if (client != nullptr) {
 client->pointer_state(values);
 }
@@ -2283,7 +2303,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeScreenGeometry(JNIEnv *env, jclass
 		return nullptr;
 	}
 	jfloat values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	if (client != nullptr) {
 		client->screen_geometry(values);
 	}
@@ -2294,7 +2314,7 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeScreenGeometry(JNIEnv *env, jclass
 JNIEXPORT jstring JNICALL
 Java_com_armyja_boxscreen_OpenXrGlasses_nativeStats(JNIEnv *env, jclass, jlong)
 {
-	GlassesClient *client = current_client();
+	std::shared_ptr<GlassesClient> client = current_client();
 	const std::string text = client == nullptr ? std::string("state=STOPPED") : client->stats();
 	return env->NewStringUTF(text.c_str());
 }

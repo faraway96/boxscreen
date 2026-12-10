@@ -2430,8 +2430,9 @@ public final class MainActivity extends Activity {
     // sprite, no mouse-to-display association. Those all die on a virtual display,
     // which is why the platform cursor never reached the panel.
     private final Handler xrPointerHandler = new Handler();
-    private long xrPointerLastTick;
     private boolean xrPointerWasClick;
+    private boolean xrPointerWasBack;
+    private boolean xrPointerWasMenu;
 
     private final Runnable xrPointerTick = new Runnable() {
         @Override public void run() {
@@ -2451,6 +2452,8 @@ public final class MainActivity extends Activity {
     private void stopXrPointer() {
         xrPointerHandler.removeCallbacks(xrPointerTick);
         xrPointerWasClick = false;
+        xrPointerWasBack = false;
+        xrPointerWasMenu = false;
     }
 
     /** Samples the OpenXR action set and drives the on-panel pointer. */
@@ -2482,8 +2485,15 @@ public final class MainActivity extends Activity {
         }
         xrPointerWasClick = click;
 
-        if (state[4] > 0.5f) sendGlassesKey(KeyEvent.KEYCODE_BACK);
-        if (state[5] > 0.5f) sendGlassesKey(KeyEvent.KEYCODE_MENU);
+        // back/menu arrive as levels, so they need the same edge detection as click.
+        // Without it a held button injects a key about 62 times a second.
+        final boolean backNow = state[4] > 0.5f;
+        if (backNow && !xrPointerWasBack) sendGlassesKey(KeyEvent.KEYCODE_BACK);
+        xrPointerWasBack = backNow;
+
+        final boolean menuNow = state[5] > 0.5f;
+        if (menuNow && !xrPointerWasMenu) sendGlassesKey(KeyEvent.KEYCODE_MENU);
+        xrPointerWasMenu = menuNow;
     }
 
     /** Routes a key press to the app display through the privileged service. */

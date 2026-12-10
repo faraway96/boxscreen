@@ -1157,24 +1157,8 @@ private:
 		// v = 1.000 on every frame while u still drifts. (Measured on the device before
 		// this fix: 3024/3024 samples at v = 1.000.)
 		//
-		// Try each hand: whichever remote is held reports a valid aim pose.
-		XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
-		bool have_aim = false;
-		for (int hand = 0; hand < 2 && !have_aim; ++hand) {
-			if (aim_space[hand] == XR_NULL_HANDLE) {
-				continue;
-			}
-			XrSpaceLocation candidate{XR_TYPE_SPACE_LOCATION};
-			if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, display_time, &candidate))) {
-				continue;
-			}
-			if ((candidate.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
-				continue;
-			}
-			location = candidate;
-			have_aim = true;
-		}
-		if (!have_aim) {
+		const AimSample sample = sample_aim(display_time);
+		if (!sample.valid) {
 			return false;
 		}
 
@@ -1188,7 +1172,7 @@ private:
 		// The aim space points down -Z, matching the quad layer's convention. The ray
 		// starts at the eye (app-space origin), never at the posed wrist -- see above.
 		const XrVector3f origin = {0.0f, 0.0f, 0.0f};
-		XrVector3f forward = quat_rotate(location.pose.orientation, {0.0f, 0.0f, -1.0f});
+		XrVector3f forward = sample.forward;
 
 		// A CV10 remote reports a constant pitch bias: holding it naturally points the
 		// aim ray a dozen degrees above where the wearer is looking, which is about the
@@ -1225,12 +1209,30 @@ private:
 	}
 
 
-	/** Diagnostic: 0 = no aim pose at all, 1 = only orientation, 2 = full pose. */
-	int
-	aim_pose_state(XrTime display_time)
+	/**
+	 * One aim sample for the whole frame.
+	 *
+	 * <p>The pointer, the click handling and the diagnostic line all need the aim
+	 * pose. Locating it separately in each of them cost up to twelve xrLocateSpace
+	 * calls per frame, every one of them between xrBeginFrame and xrEndFrame. This
+	 * samples both hands once and everything downstream reads the result.
+	 */
+	struct AimSample
 	{
+		bool valid = false;
+		int hand = -1;
+		/** 0 = no aim pose, 1 = orientation only, 2 = full pose. */
+		int pose_state = 0;
+		XrQuaternionf orientation{0.0f, 0.0f, 0.0f, 1.0f};
+		XrVector3f forward{0.0f, 0.0f, -1.0f};
+	};
+
+	AimSample
+	sample_aim(XrTime display_time)
+	{
+		AimSample sample;
 		if (app_space == XR_NULL_HANDLE) {
-			return 0;
+			return sample;
 		}
 		for (int hand = 0; hand < 2; ++hand) {
 			if (aim_space[hand] == XR_NULL_HANDLE) {
@@ -1243,47 +1245,16 @@ private:
 			if ((loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
 				continue;
 			}
-			const bool pos = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
-			return pos ? 2 : 1;
+			sample.valid = true;
+			sample.hand = hand;
+			sample.pose_state =
+			    (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 ? 2 : 1;
+			sample.orientation = loc.pose.orientation;
+			sample.forward = quat_rotate(loc.pose.orientation, {0.0f, 0.0f, -1.0f});
+			return sample;
 		}
-		return 0;
+		return sample;
 	}
-
-	/** Diagnostic: the aim direction in app space, or a zero vector if none. */
-XrVector3f
-aim_direction(XrTime display_time)
-{
-for (int hand = 0; hand < 2; ++hand) {
-if (aim_space[hand] == XR_NULL_HANDLE) {
-continue;
-}
-XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, display_time, &loc)) ||
-    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
-continue;
-}
-return quat_rotate(loc.pose.orientation, {0.0f, 0.0f, -1.0f});
-}
-return {0.0f, 0.0f, 0.0f};
-}
-
-/** Diagnostic: which hand supplied the pose, or -1. */
-	int
-	aim_hand(XrTime display_time)
-	{
-		for (int hand = 0; hand < 2; ++hand) {
-			if (aim_space[hand] == XR_NULL_HANDLE) {
-				continue;
-			}
-			XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-			if (XR_SUCCEEDED(xrLocateSpace(aim_space[hand], app_space, display_time, &loc)) &&
-			    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
-				return hand;
-			}
-		}
-		return -1;
-	}
-
 
 	/**
 	* Samples the action set once per frame and publishes a pointer position.
@@ -1330,10 +1301,12 @@ return {0.0f, 0.0f, 0.0f};
 			const int64_t now = now_ns();
 			if (now - last_log >= 1000000000LL) {
 				last_log = now;
+				// One sample_aim() covers the whole line; calling the three old
+				// diagnostic helpers here re-located both hands before every print.
+				const AimSample logged = sample_aim(display_time);
 				LOGI("pointer: aim=%d u=%.3f v=%.3f pose=%d hand=%d dir=(%.2f %.2f %.2f)",
-				     aim_visible ? 1 : 0, u, v, aim_pose_state(display_time),
-				     aim_hand(display_time), aim_direction(display_time).x,
-				     aim_direction(display_time).y, aim_direction(display_time).z);
+				     aim_visible ? 1 : 0, u, v, logged.pose_state, logged.hand,
+				     logged.forward.x, logged.forward.y, logged.forward.z);
 			}
 		}
 		// Fallback 1: an absolute trackpad position, for profiles that report one.
@@ -1440,7 +1413,6 @@ return {0.0f, 0.0f, 0.0f};
 			pointer_back = back;
 			pointer_menu = menu;
 		}
-		(void)display_time;
 	}
 
 	bool
@@ -2114,49 +2086,49 @@ return {0.0f, 0.0f, 0.0f};
 // needs Android input plumbing, so none of it depends on a virtual display
 // having an InputReader viewport -- which is exactly why the platform cursor
 // and the mouse-to-display association die in glasses mode.
-XrActionSet input_actionset = XR_NULL_HANDLE;
-XrAction act_trackpad = XR_NULL_HANDLE;      // VECTOR2F, -1..1
-XrAction act_trackpad_touch = XR_NULL_HANDLE;
-XrAction act_trackpad_click = XR_NULL_HANDLE;
-XrAction act_stick = XR_NULL_HANDLE;         // VECTOR2F, -1..1
-XrAction act_click = XR_NULL_HANDLE;         // BOOLEAN
-XrAction act_back = XR_NULL_HANDLE;          // BOOLEAN
-XrAction act_menu = XR_NULL_HANDLE;          // BOOLEAN
-XrAction act_aim = XR_NULL_HANDLE;           // pose, optional
+	XrActionSet input_actionset = XR_NULL_HANDLE;
+	XrAction act_trackpad = XR_NULL_HANDLE;      // VECTOR2F, -1..1
+	XrAction act_trackpad_touch = XR_NULL_HANDLE;
+	XrAction act_trackpad_click = XR_NULL_HANDLE;
+	XrAction act_stick = XR_NULL_HANDLE;         // VECTOR2F, -1..1
+	XrAction act_click = XR_NULL_HANDLE;         // BOOLEAN
+	XrAction act_back = XR_NULL_HANDLE;          // BOOLEAN
+	XrAction act_menu = XR_NULL_HANDLE;          // BOOLEAN
+	XrAction act_aim = XR_NULL_HANDLE;           // pose, optional
 	XrSpace aim_space[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
 
 // Published to Java. Written on the render thread only.
-std::mutex pointer_mutex;
-float pointer_u = 0.5f;
-float pointer_v = 0.5f;
-bool pointer_visible = false;
-bool pointer_click = false;
-bool pointer_back = false;
-bool pointer_menu = false;
+	std::mutex pointer_mutex;
+	float pointer_u = 0.5f;
+	float pointer_v = 0.5f;
+	bool pointer_visible = false;
+	bool pointer_click = false;
+	bool pointer_back = false;
+	bool pointer_menu = false;
 
 // The aim direction captured when the panel appeared, treated as "cursor centre".
 // A CV10 remote carries a constant pitch bias close to the panel's half-height, so
 // only aim movement relative to this reference is mapped onto the panel.
-XrVector3f aim_reference = {0.0f, 0.0f, -1.0f};
-bool aim_reference_valid = false;
+	XrVector3f aim_reference = {0.0f, 0.0f, -1.0f};
+	bool aim_reference_valid = false;
 
-// Latched so the Java side sees a one-frame edge on click only; back and menu
-// are published as levels because Java already debounces them per keypress.
-bool last_click = false;
-int64_t last_stick_ns = 0;
-XrPath hand_paths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+	// Only click is edge-detected here; back and menu are published as levels and
+	// MainActivity.java debounces them itself.
+	bool last_click = false;
+	int64_t last_stick_ns = 0;
+	XrPath hand_paths[2] = {XR_NULL_PATH, XR_NULL_PATH};
 
-uint32_t
-hand_count() const
-{
-return (hand_paths[0] != XR_NULL_PATH && hand_paths[1] != XR_NULL_PATH) ? 2u : 0u;
-}
+	uint32_t
+	hand_count() const
+	{
+		return (hand_paths[0] != XR_NULL_PATH && hand_paths[1] != XR_NULL_PATH) ? 2u : 0u;
+	}
 
-static float
-clamp01(float value)
-{
-return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
-}
+	static float
+	clamp01(float value)
+	{
+		return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+	}
 
 };
 

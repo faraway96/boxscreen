@@ -993,7 +993,8 @@ private:
 			for (const auto &entry : list) {
 				XrPath p = XR_NULL_PATH;
 				if (entry.second == XR_NULL_HANDLE ||
-				XR_FAILED(xrStringToPath(instance, entry.first.c_str(), &p))) {
+				    XR_FAILED(xrStringToPath(instance, entry.first.c_str(), &p))) {
+					LOGI("  skip %s (no such path)", entry.first.c_str());
 					continue;
 				}
 				bindings.push_back({entry.second, p});
@@ -1002,13 +1003,31 @@ private:
 				return;
 			}
 			XrInteractionProfileSuggestedBinding suggested{
-				XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+			    XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
 			suggested.interactionProfile = profile_path;
 			suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
 			suggested.suggestedBindings = bindings.data();
 			const XrResult rr = xrSuggestInteractionProfileBindings(instance, &suggested);
 			LOGI("suggested %zu bindings for %s -> %s", bindings.size(), profile,
-			describe_result(rr).c_str());
+			     describe_result(rr).c_str());
+			if (XR_FAILED(rr)) {
+				// A rejected profile means one bad subaction path. Retry one at a time
+				// so the log names the offender instead of the whole set.
+				for (const XrActionSuggestedBinding &single : bindings) {
+					XrInteractionProfileSuggestedBinding one{
+					    XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+					one.interactionProfile = profile_path;
+					one.countSuggestedBindings = 1;
+					one.suggestedBindings = &single;
+					char buf[XR_MAX_PATH_LENGTH] = {0};
+					uint32_t len = 0;
+					xrPathToString(instance, single.binding, sizeof(buf), &len, buf);
+					const XrResult ra = xrSuggestInteractionProfileBindings(instance, &one);
+					if (XR_FAILED(ra)) {
+						LOGI("  rejected: %s -> %s", buf, describe_result(ra).c_str());
+					}
+				}
+			}
 		};
 
 		// CV10 remotes: the phone-as-controller overlay and a Bluetooth CF20.

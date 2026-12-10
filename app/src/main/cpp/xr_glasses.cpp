@@ -461,6 +461,19 @@ public:
 	int swapchain_width_px() const { return quad_width.load(); }
 	int swapchain_height_px() const { return quad_height.load(); }
 
+/** Copies the last sampled remote-pointer state out under the lock. */
+void
+pointer_state(float out[6])
+{
+std::lock_guard<std::mutex> lock(pointer_mutex);
+out[0] = pointer_u;
+out[1] = pointer_v;
+out[2] = pointer_visible ? 1.0f : 0.0f;
+out[3] = pointer_click ? 1.0f : 0.0f;
+out[4] = pointer_back ? 1.0f : 0.0f;
+out[5] = pointer_menu ? 1.0f : 0.0f;
+}
+
 private:
 	void
 	release_activity(JNIEnv *env)
@@ -519,8 +532,14 @@ private:
 		// xrInitializeLoaderKHR. Calling xrEnumerateInstanceExtensionProperties
 		// before this fails with "LoadRuntime cannot run because
 		// xrInitializeLoaderKHR was not successfully called".
-		return init_loader(env) && init_instance() && init_egl() && init_source_texture(env) &&
-		       init_session() && init_swapchain() && init_gl();
+		const bool ready = init_loader(env) && init_instance() && init_egl() &&
+		                   init_source_texture(env) && init_session() && init_swapchain() && init_gl();
+		if (ready) {
+			// Input is optional: a runtime that refuses the action set must still
+			// leave a working display, so the result is logged but not fatal.
+			init_input();
+		}
+		return ready;
 	}
 
 	/**
@@ -873,6 +892,295 @@ private:
 		return true;
 	}
 
+	/**
+	* Creates the action set the CV10 remotes drive and attaches it to the session.
+	*
+	* <p>One action can be suggested against several interaction profiles: the runtime
+	* then picks whichever profile the hardware on the user's hands actually reports.
+	* That is what lets a single set cover the phone-as-controller overlay, a Bluetooth
+	* CF20 and a plain Android gamepad at the same time, without the client knowing
+	* which one is connected.
+	*
+	* <p>Every failure here is logged and then ignored. Losing input must degrade to
+	* "the panel renders but nothing moves", never to a dead OpenXR session.
+	*/
+	bool
+	init_input()
+	{
+		auto path_of = [this](const char *literal, XrPath &out) {
+			const XrResult rr = xrStringToPath(instance, literal, &out);
+			if (XR_FAILED(rr)) {
+				LOGI("xrStringToPath(%s) -> %s", literal, describe_result(rr).c_str());
+				return false;
+			}
+			return true;
+		};
+
+		XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+		std::strncpy(set_info.actionSetName, "boxscreen_input", XR_MAX_ACTION_SET_NAME_SIZE - 1);
+		std::strncpy(set_info.localizedActionSetName, "BoxScreen input",
+		XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
+		set_info.priority = 0;
+		XrResult r = xrCreateActionSet(instance, &set_info, &input_actionset);
+		if (XR_FAILED(r)) {
+			LOGI("xrCreateActionSet -> %s (input disabled)", describe_result(r).c_str());
+			input_actionset = XR_NULL_HANDLE;
+			return false;
+		}
+
+		// Both hand subaction paths are offered, so one action serves whichever hand
+		// the runtime decided the remote belongs to: the phone overlay reports as the
+		// left hand, a CF20 as the right.
+		path_of("/user/hand/left", hand_paths[0]);
+		path_of("/user/hand/right", hand_paths[1]);
+		const uint32_t hand_count =
+		(hand_paths[0] != XR_NULL_PATH && hand_paths[1] != XR_NULL_PATH) ? 2 : 0;
+
+		auto make_action = [this, hand_count](const char *name, const char *localized,
+		XrActionType type, bool per_hand, XrAction &out) {
+			XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+			std::strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+			std::strncpy(info.localizedActionName, localized, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+			info.actionType = type;
+			info.countSubactionPaths = per_hand ? hand_count : 0;
+			info.subactionPaths = per_hand ? hand_paths : nullptr;
+			const XrResult rr = xrCreateAction(input_actionset, &info, &out);
+			if (XR_FAILED(rr)) {
+				LOGI("xrCreateAction(%s) -> %s", name, describe_result(rr).c_str());
+				out = XR_NULL_HANDLE;
+				return false;
+			}
+			return true;
+		};
+
+		bool ok = true;
+		ok &= make_action("trackpad", "Trackpad", XR_ACTION_TYPE_VECTOR2F_INPUT, true, act_trackpad);
+		ok &= make_action("trackpad_touch", "Trackpad touch", XR_ACTION_TYPE_BOOLEAN_INPUT, true,
+		act_trackpad_touch);
+		ok &= make_action("trackpad_click", "Trackpad click", XR_ACTION_TYPE_BOOLEAN_INPUT, true,
+		act_trackpad_click);
+		ok &= make_action("aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, true, act_aim);
+		ok &= make_action("back", "Back", XR_ACTION_TYPE_BOOLEAN_INPUT, true, act_back);
+		ok &= make_action("menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT, true, act_menu);
+		// The gamepad has no hand subaction path, so its actions must be created
+		// without one: an action carrying subaction paths only answers for those.
+		ok &= make_action("stick", "Stick", XR_ACTION_TYPE_VECTOR2F_INPUT, false, act_stick);
+		ok &= make_action("click", "Click", XR_ACTION_TYPE_BOOLEAN_INPUT, false, act_click);
+		if (!ok) {
+			return false;
+		}
+
+		if (act_aim != XR_NULL_HANDLE && hand_paths[0] != XR_NULL_PATH) {
+			XrActionSpaceCreateInfo space_info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+			space_info.action = act_aim;
+			space_info.subactionPath = hand_paths[0];
+			space_info.poseInActionSpace.orientation.w = 1.0f;
+			const XrResult rr = xrCreateActionSpace(session, &space_info, &aim_space);
+			if (XR_FAILED(rr)) {
+				LOGI("xrCreateActionSpace(aim) -> %s", describe_result(rr).c_str());
+				aim_space = XR_NULL_HANDLE;
+			}
+		}
+
+		auto suggest = [this](const char *profile, const std::vector<std::pair<std::string, XrAction>> &list) {
+			XrPath profile_path = XR_NULL_PATH;
+			if (XR_FAILED(xrStringToPath(instance, profile, &profile_path))) {
+				LOGI("skip profile %s (no path)", profile);
+				return;
+			}
+			std::vector<XrActionSuggestedBinding> bindings;
+			bindings.reserve(list.size());
+			for (const auto &entry : list) {
+				XrPath p = XR_NULL_PATH;
+				if (entry.second == XR_NULL_HANDLE ||
+				XR_FAILED(xrStringToPath(instance, entry.first.c_str(), &p))) {
+					continue;
+				}
+				bindings.push_back({entry.second, p});
+			}
+			if (bindings.empty()) {
+				return;
+			}
+			XrInteractionProfileSuggestedBinding suggested{
+				XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+			suggested.interactionProfile = profile_path;
+			suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
+			suggested.suggestedBindings = bindings.data();
+			const XrResult rr = xrSuggestInteractionProfileBindings(instance, &suggested);
+			LOGI("suggested %zu bindings for %s -> %s", bindings.size(), profile,
+			describe_result(rr).c_str());
+		};
+
+		// CV10 remotes: the phone-as-controller overlay and a Bluetooth CF20.
+		for (int hand = 0; hand < 2; ++hand) {
+			if (hand_paths[hand] == XR_NULL_PATH) {
+				continue;
+			}
+			const std::string p =
+			std::string(hand == 0 ? "/user/hand/left/input/" : "/user/hand/right/input/");
+			suggest("/interaction_profiles/huawei/controller",
+			{{p + "trackpad", act_trackpad},
+				{p + "trackpad/touch", act_trackpad_touch},
+				{p + "trackpad/click", act_trackpad_click},
+				{p + "aim/pose", act_aim},
+				{p + "back/click", act_back},
+				{p + "home/click", act_menu}});
+		}
+		// A plain Android gamepad, if the runtime has one paired.
+		suggest("/interaction_profiles/microsoft/xbox_controller",
+		{{"/user/gamepad/input/thumbstick_left", act_stick},
+			{"/user/gamepad/input/a/click", act_click},
+			{"/user/gamepad/input/back/click", act_back},
+			{"/user/gamepad/input/menu/click", act_menu}});
+		// Fallback for a bare remote: keeps select/menu/aim alive.
+		suggest("/interaction_profiles/khr/simple_controller",
+		{{"/user/hand/left/input/select/click", act_click},
+			{"/user/hand/left/input/menu/click", act_menu},
+			{"/user/hand/left/input/aim/pose", act_aim}});
+
+		XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+		attach.countActionSets = 1;
+		attach.actionSets = &input_actionset;
+		r = xrAttachSessionActionSets(session, &attach);
+		if (XR_FAILED(r)) {
+			LOGI("xrAttachSessionActionSets -> %s (input disabled)", describe_result(r).c_str());
+			return false;
+		}
+		LOGI("input ready: action set attached");
+		return true;
+	}
+
+	/**
+	* Samples the action set once per frame and publishes a pointer position.
+	*
+	* <p>Preference order follows precision: an absolute trackpad position is exact,
+	* a gamepad stick is integrated, and with neither the pointer simply stays put.
+	* The runtime reports VECTOR2F inputs in -1..1, so the mapping to the 0..1 panel
+	* coordinate is (value + 1) / 2.
+	*/
+	void
+	poll_input(XrTime display_time)
+	{
+		if (input_actionset == XR_NULL_HANDLE || session == XR_NULL_HANDLE) {
+			return;
+		}
+		XrActiveActionSet active{input_actionset, XR_NULL_PATH};
+		XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+		sync.countActiveActionSets = 1;
+		sync.activeActionSets = &active;
+		if (XR_FAILED(xrSyncActions(session, &sync))) {
+			return;
+		}
+
+		bool visible = false;
+		float u = pointer_u;
+		float v = pointer_v;
+
+		// 1. Absolute trackpad position (phone overlay / CF20). Take the first hand
+		//    that is actually touched so the two subactions never fight.
+		for (uint32_t i = 0; i < hand_count(); ++i) {
+			XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
+			XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action = act_trackpad;
+			info.subactionPath = hand_paths[i];
+			if (act_trackpad == XR_NULL_HANDLE || XR_FAILED(xrGetActionStateVector2f(session, &info, &state)) ||
+			!state.isActive) {
+				continue;
+			}
+			XrActionStateBoolean touch{XR_TYPE_ACTION_STATE_BOOLEAN};
+			XrActionStateGetInfo touch_info{XR_TYPE_ACTION_STATE_GET_INFO};
+			touch_info.action = act_trackpad_touch;
+			touch_info.subactionPath = hand_paths[i];
+			bool touched = true;
+			if (act_trackpad_touch != XR_NULL_HANDLE &&
+			XR_SUCCEEDED(xrGetActionStateBoolean(session, &touch_info, &touch))) {
+				touched = touch.currentState;
+			}
+			if (!touched) {
+				continue;
+			}
+			u = clamp01((state.currentState.x + 1.0f) * 0.5f);
+			v = clamp01((state.currentState.y + 1.0f) * 0.5f);
+			visible = true;
+			break;
+		}
+
+		// 2. Gamepad stick, integrated over the frame delta.
+		if (!visible && act_stick != XR_NULL_HANDLE) {
+			XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
+			XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action = act_stick;
+			info.subactionPath = XR_NULL_PATH;
+			if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &info, &stick)) && stick.isActive) {
+				const float x = stick.currentState.x;
+				const float y = stick.currentState.y;
+				if (std::fabs(x) > 0.12f || std::fabs(y) > 0.12f) {
+					const int64_t now = now_ns();
+					const float dt = last_stick_ns == 0
+					? 1.0f / 60.0f
+					: std::min(0.1f, static_cast<float>(now - last_stick_ns) * 1e-9f);
+					last_stick_ns = now;
+					// A full deflection crosses the panel in about 1.2 s.
+					u = clamp01(pointer_u + x * dt * 0.85f);
+					v = clamp01(pointer_v - y * dt * 0.85f);
+					visible = true;
+				} else {
+					last_stick_ns = 0;
+				}
+			}
+		} else {
+			last_stick_ns = 0;
+		}
+
+		// 3. Edge-detect the buttons so Java sees one press per activation.
+		bool click = false;
+		bool back = false;
+		bool menu = false;
+		auto boolean_state = [this](XrAction action, XrPath sub, bool &out) {
+			if (action == XR_NULL_HANDLE) {
+				return;
+			}
+			XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+			XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action = action;
+			info.subactionPath = sub;
+			if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &info, &state)) && state.isActive) {
+				out = state.currentState;
+			}
+		};
+		bool click_level = false;
+		for (uint32_t i = 0; i < hand_count(); ++i) {
+			bool pad = false;
+			boolean_state(act_trackpad_click, hand_paths[i], pad);
+			click_level = click_level || pad;
+			bool b = false;
+			boolean_state(act_back, hand_paths[i], b);
+			back = back || b;
+			bool m = false;
+			boolean_state(act_menu, hand_paths[i], m);
+			menu = menu || m;
+		}
+		bool pad_click = false;
+		boolean_state(act_click, XR_NULL_PATH, pad_click);
+		click_level = click_level || pad_click;
+		click = click_level && !last_click;
+		last_click = click_level;
+
+		{
+			std::lock_guard<std::mutex> lock(pointer_mutex);
+			pointer_u = u;
+			pointer_v = v;
+			pointer_visible = visible || pointer_visible;
+			if (click || back || menu) {
+				pointer_visible = true;
+			}
+			pointer_click = click;
+			pointer_back = back;
+			pointer_menu = menu;
+		}
+		(void)display_time;
+	}
+
 	bool
 	init_swapchain()
 	{
@@ -1080,6 +1388,10 @@ private:
 				apply_recenter(frame_state.predictedDisplayTime);
 			}
 
+			// Sample the remotes after the frame time is known so stick integration
+			// has a real delta, and before the layer is built so the pointer Java
+			// draws this frame matches the pose used this frame.
+			poll_input(frame_state.predictedDisplayTime);
 
 			bool rendered = false;
 			XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
@@ -1388,6 +1700,14 @@ private:
 			xrDestroySwapchain(quad_swapchain);
 			quad_swapchain = XR_NULL_HANDLE;
 		}
+		if (aim_space != XR_NULL_HANDLE) {
+			xrDestroySpace(aim_space);
+			aim_space = XR_NULL_HANDLE;
+		}
+		if (input_actionset != XR_NULL_HANDLE) {
+			xrDestroyActionSet(input_actionset);
+			input_actionset = XR_NULL_HANDLE;
+		}
 		if (head_space != XR_NULL_HANDLE) {
 			xrDestroySpace(head_space);
 			head_space = XR_NULL_HANDLE;
@@ -1498,6 +1818,53 @@ private:
 
 	// The reported size is only valid once init_swapchain ran.
 	std::atomic<bool> size_valid{false};
+// ---- XR input (phone controller / CF20 / Xbox pad) -------------------
+//
+// MONADO already ingests every CV10 remote: the phone-as-controller overlay
+// feeds /user/hand/{left,right} through the huawei/controller profile, and a
+// Bluetooth CF20 arrives on the same profile. An Android gamepad is exposed
+// separately on /user/gamepad with microsoft/xbox_controller. None of that
+// needs Android input plumbing, so none of it depends on a virtual display
+// having an InputReader viewport -- which is exactly why the platform cursor
+// and the mouse-to-display association die in glasses mode.
+XrActionSet input_actionset = XR_NULL_HANDLE;
+XrAction act_trackpad = XR_NULL_HANDLE;      // VECTOR2F, -1..1
+XrAction act_trackpad_touch = XR_NULL_HANDLE;
+XrAction act_trackpad_click = XR_NULL_HANDLE;
+XrAction act_stick = XR_NULL_HANDLE;         // VECTOR2F, -1..1
+XrAction act_click = XR_NULL_HANDLE;         // BOOLEAN
+XrAction act_back = XR_NULL_HANDLE;          // BOOLEAN
+XrAction act_menu = XR_NULL_HANDLE;          // BOOLEAN
+XrAction act_aim = XR_NULL_HANDLE;           // pose, optional
+XrSpace aim_space = XR_NULL_HANDLE;
+
+// Published to Java. Written on the render thread only.
+std::mutex pointer_mutex;
+float pointer_u = 0.5f;
+float pointer_v = 0.5f;
+bool pointer_visible = false;
+bool pointer_click = false;
+bool pointer_back = false;
+bool pointer_menu = false;
+
+// Latched so the Java side sees a one-frame edge on click only; back and menu
+// are published as levels because Java already debounces them per keypress.
+bool last_click = false;
+int64_t last_stick_ns = 0;
+XrPath hand_paths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+
+uint32_t
+hand_count() const
+{
+return (hand_paths[0] != XR_NULL_PATH && hand_paths[1] != XR_NULL_PATH) ? 2u : 0u;
+}
+
+static float
+clamp01(float value)
+{
+return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+}
+
 };
 
 std::mutex g_client_mutex;
@@ -1601,6 +1968,30 @@ Java_com_armyja_boxscreen_OpenXrGlasses_nativeScreenGeometry(JNIEnv *env, jclass
 	}
 	env->SetFloatArrayRegion(out, 0, 4, values);
 	return out;
+}
+
+/**
+ * Publishes the remote's pointer state as
+ * {u, v, visible, click, back, menu, aimValid, aimX, aimY, aimZ, aimQx, aimQy, aimQz, aimQw}.
+ *
+ * <p>u/v are panel-normalised (0..1). click/back/menu are one-frame edges, so the
+ * caller can act on them without its own debouncing.
+ */
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_armyja_boxscreen_OpenXrGlasses_nativePointerState(JNIEnv *env, jclass, jlong handle)
+{
+jfloatArray out = env->NewFloatArray(14);
+if (out == nullptr) {
+return nullptr;
+}
+GlassesClient *client = reinterpret_cast<GlassesClient *>(handle);
+float values[14] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+if (client != nullptr) {
+client->pointer_state(values);
+}
+env->SetFloatArrayRegion(out, 0, 14, values);
+return out;
 }
 
 JNIEXPORT jstring JNICALL

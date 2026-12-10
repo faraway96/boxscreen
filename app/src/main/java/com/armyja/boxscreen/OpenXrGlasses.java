@@ -169,6 +169,27 @@ final class OpenXrGlasses {
     private static native void nativeSetScreen(long handle, float aspectRatio, float distanceMetres,
                                                float horizontalFovDeg, float yawDegrees);
     private static native void nativeRecenter(long handle);
+    /**
+     * Last sampled state of the CV10 remotes, as
+     * {u, v, visible, click, back, menu, ...reserved}.
+     *
+     * <p>u/v are panel-normalised (0..1); click/back/menu are one-frame edges. The
+     * values come from the OpenXR action set, so they arrive whether the wearer is
+     * using the phone-as-controller overlay, a Bluetooth CF20 or a gamepad. Returns
+     * null before the session publishes its first frame.
+     */
+    public float[] pointerState() {
+        long handle = this.handle;
+        if (handle == 0L) return null;
+        try {
+            return nativePointerState(handle);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "pointerState failed", e);
+            return null;
+        }
+    }
+
+    private static native float[] nativePointerState(long handle);
     private static native float[] nativeScreenGeometry(long handle);
     private static native String nativeStats(long handle);
     private static native String nativeLastError();

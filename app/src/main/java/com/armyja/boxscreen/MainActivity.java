@@ -37,6 +37,7 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.KeyEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceControl;
@@ -2380,6 +2381,7 @@ public final class MainActivity extends Activity {
                 attachGlassesTrackpad();
                 startGlassesScreen();
                 scheduleGlassesStats();
+                scheduleXrPointer();
                 status("眼镜模式已开启，虚拟屏输出到 CV10");
             });
         }, "boxscreen-xr-start").start();
@@ -2418,6 +2420,79 @@ public final class MainActivity extends Activity {
     private void scheduleGlassesStats() {
         glassesStatsHandler.removeCallbacks(glassesStatsTick);
         glassesStatsHandler.postDelayed(glassesStatsTick, 1000);
+    }
+
+    // ---- XR remote pointer -------------------------------------------------
+    //
+    // MONADO turns the phone-as-controller overlay, a Bluetooth CF20 and a gamepad
+    // into one OpenXR action set. Reading it here keeps the glasses pointer out of
+    // Android's display plumbing entirely: no InputReader viewport, no cursor
+    // sprite, no mouse-to-display association. Those all die on a virtual display,
+    // which is why the platform cursor never reached the panel.
+    private final Handler xrPointerHandler = new Handler();
+    private long xrPointerLastTick;
+    private boolean xrPointerWasClick;
+
+    private final Runnable xrPointerTick = new Runnable() {
+        @Override public void run() {
+            if (!glassesMode) return;
+            pollXrPointer();
+            xrPointerHandler.postDelayed(this, XR_POINTER_INTERVAL_MS);
+        }
+    };
+
+    private static final long XR_POINTER_INTERVAL_MS = 16;
+
+    private void scheduleXrPointer() {
+        xrPointerHandler.removeCallbacks(xrPointerTick);
+        if (glassesMode) xrPointerHandler.post(xrPointerTick);
+    }
+
+    private void stopXrPointer() {
+        xrPointerHandler.removeCallbacks(xrPointerTick);
+        xrPointerWasClick = false;
+    }
+
+    /** Samples the OpenXR action set and drives the on-panel pointer. */
+    private void pollXrPointer() {
+        final MousePointerView pointer = mousePointerView;
+        if (pointer == null || displayService == null) return;
+        final float[] state = glasses.pointerState();
+        if (state == null || state.length < 6) return;
+        final boolean visible = state[2] > 0.5f;
+        if (!visible) {
+            xrPointerWasClick = false;
+            return;
+        }
+        final int width = portraitMode ? baseHeight : baseWidth;
+        final int height = portraitMode ? baseWidth : baseHeight;
+        if (width <= 0 || height <= 0) return;
+        final float x = clamp01(state[0]) * width;
+        final float y = clamp01(state[1]) * height;
+        pointer.showXrPointer(x, y);
+
+        final boolean click = state[3] > 0.5f;
+        if (click && !xrPointerWasClick) {
+            injectGlassesPointer(clamp01(state[0]), clamp01(state[1]), MotionEvent.ACTION_DOWN);
+        } else if (!click && xrPointerWasClick) {
+            injectGlassesPointer(clamp01(state[0]), clamp01(state[1]), MotionEvent.ACTION_UP);
+        }
+        xrPointerWasClick = click;
+
+        if (state[4] > 0.5f) sendGlassesKey(KeyEvent.KEYCODE_BACK);
+        if (state[5] > 0.5f) sendGlassesKey(KeyEvent.KEYCODE_MENU);
+    }
+
+    /** Routes a key press to the app display through the privileged service. */
+    private void sendGlassesKey(int keyCode) {
+        final IDisplayService service = displayService;
+        if (service == null) return;
+        try {
+            service.injectKey(keyCode, true);
+            service.injectKey(keyCode, false);
+        } catch (RemoteException | RuntimeException e) {
+            Log.w(TAG, "key injection failed key=" + keyCode, e);
+        }
     }
 
     private static final String PREF_GLASSES_DISTANCE = "glasses_distance";
@@ -2974,6 +3049,7 @@ public final class MainActivity extends Activity {
             glassesMode = false;
             glassesStarting = false;
             glassesStatsHandler.removeCallbacks(glassesStatsTick);
+            stopXrPointer();
             detachGlassesTrackpad();
             try { glasses.stop(); } catch (RuntimeException e) { Log.w(TAG, "stop glasses", e); }
             getPreferences(MODE_PRIVATE).edit().putBoolean("glasses_mode", false).apply();
@@ -6865,6 +6941,29 @@ public final class MainActivity extends Activity {
             tinted.setTint(tintColor);
             tinted.draw(canvas);
             canvas.restoreToCount(save);
+        }
+
+        /**
+         * Draws the pointer at an already-resolved panel position.
+         *
+         * <p>Unlike {@link #showPointer()} this takes absolute virtual-display pixels
+         * instead of deriving them from a raw hover position, because an XR remote
+         * reports a panel coordinate, not a phone-screen coordinate.
+         */
+        void showXrPointer(float x, float y) {
+            boolean wasVisible = pointerVisible;
+            virtualPointerX = Math.max(0f, Math.min(getWidth() > 0 ? getWidth() - 1f : x, x));
+            virtualPointerY = Math.max(0f, Math.min(getHeight() > 0 ? getHeight() - 1f : y, y));
+            pointerX = virtualPointerX;
+            pointerY = virtualPointerY;
+            pointerVisible = true;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (!wasVisible || now - lastHideRescheduleAt >= 250) {
+                handler.removeCallbacks(hidePointer);
+                handler.postDelayed(hidePointer, 1800);
+                lastHideRescheduleAt = now;
+            }
+            invalidate();
         }
 
         private void showPointer() {

@@ -1089,6 +1089,49 @@ private:
 	}
 
 	/**
+	 * Rotates the aim direction so the direction captured as "centre" points down -Z.
+	 *
+	 * <p>Only the difference from the captured reference reaches the intersection, so
+	 * a constant pitch or yaw bias in the remote cancels out instead of pinning the
+	 * pointer to an edge.
+	 */
+	XrVector3f
+	apply_aim_bias(const XrVector3f &forward) const
+	{
+		// q = reference * conjugate(forward) applied to forward's own frame: build the
+		// quaternion that rotates the reference onto -Z, then apply it to forward.
+		const XrVector3f target{0.0f, 0.0f, -1.0f};
+		const XrQuaternionf to_centre = quat_between(aim_reference, target);
+		return quat_rotate(to_centre, forward);
+	}
+
+	/** Shortest-arc quaternion rotating @p from onto @p to (both unit length). */
+	static XrQuaternionf
+	quat_between(const XrVector3f &from, const XrVector3f &to)
+	{
+		const float dot = from.x * to.x + from.y * to.y + from.z * to.z;
+		if (dot > 0.9999f) {
+			return {0.0f, 0.0f, 0.0f, 1.0f};
+		}
+		if (dot < -0.9999f) {
+			// Opposite vectors: any perpendicular axis is a valid 180 degree rotation.
+			return {0.0f, 1.0f, 0.0f, 0.0f};
+		}
+		XrVector3f axis{from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z,
+		                from.x * to.y - from.y * to.x};
+		const float len = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+		if (len < 1e-6f) {
+			return {0.0f, 0.0f, 0.0f, 1.0f};
+		}
+		axis.x /= len;
+		axis.y /= len;
+		axis.z /= len;
+		const float angle = std::acos(std::clamp(dot, -1.0f, 1.0f));
+		const float s = std::sin(angle * 0.5f);
+		return {axis.x * s, axis.y * s, axis.z * s, std::cos(angle * 0.5f)};
+	}
+
+	/**
 	 * Intersects the aim ray with the panel plane and returns panel-normalised UV.
 	 *
 	 * <p>The ray arrives in app space, which is also where the panel is placed, so this
@@ -1145,7 +1188,22 @@ private:
 		// The aim space points down -Z, matching the quad layer's convention. The ray
 		// starts at the eye (app-space origin), never at the posed wrist -- see above.
 		const XrVector3f origin = {0.0f, 0.0f, 0.0f};
-		const XrVector3f forward = quat_rotate(location.pose.orientation, {0.0f, 0.0f, -1.0f});
+		XrVector3f forward = quat_rotate(location.pose.orientation, {0.0f, 0.0f, -1.0f});
+
+		// A CV10 remote reports a constant pitch bias: holding it naturally points the
+		// aim ray a dozen degrees above where the wearer is looking, which is about the
+		// full half-height of the panel. An absolute intersection would pin the pointer
+		// to the top edge no matter where the remote is pointed.
+		//
+		// So the panel is addressed by aim *movement* rather than by absolute aim: the
+		// direction observed when the panel appeared is treated as "centre", and only
+		// what the wearer does relative to that moves the cursor. This is how a 3DoF
+		// pointer is normally built, and it removes any constant bias on both axes.
+		if (!aim_reference_valid) {
+			aim_reference = forward;
+			aim_reference_valid = true;
+		}
+		forward = apply_aim_bias(forward);
 		// Work in panel-local space so the panel plane is simply z == 0.
 		const XrVector3f to_origin{origin.x - panel_pose.position.x, origin.y - panel_pose.position.y,
 		                           origin.z - panel_pose.position.z};
@@ -2068,6 +2126,12 @@ bool pointer_visible = false;
 bool pointer_click = false;
 bool pointer_back = false;
 bool pointer_menu = false;
+
+// The aim direction captured when the panel appeared, treated as "cursor centre".
+// A CV10 remote carries a constant pitch bias close to the panel's half-height, so
+// only aim movement relative to this reference is mapped onto the panel.
+XrVector3f aim_reference = {0.0f, 0.0f, -1.0f};
+bool aim_reference_valid = false;
 
 // Latched so the Java side sees a one-frame edge on click only; back and menu
 // are published as levels because Java already debounces them per keypress.

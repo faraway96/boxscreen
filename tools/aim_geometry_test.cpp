@@ -46,6 +46,26 @@ static Pose panel_pose(float yaw_deg, float distance, float y_off) {
     return p;
 }
 
+// quat_between()/apply_aim_bias(): the aim direction captured when the panel
+// appeared is the cursor centre, so a constant bias in the remote cancels out.
+static Quat quat_between(const V3 &from, const V3 &to) {
+    const float dot = from.x * to.x + from.y * to.y + from.z * to.z;
+    if (dot > 0.9999f) return {0, 0, 0, 1};
+    if (dot < -0.9999f) return {0, 1, 0, 0};
+    V3 axis{from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z,
+            from.x * to.y - from.y * to.x};
+    const float len = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+    if (len < 1e-6f) return {0, 0, 0, 1};
+    axis.x /= len; axis.y /= len; axis.z /= len;
+    const float angle = std::acos(dot < -1 ? -1 : (dot > 1 ? 1 : dot));
+    const float s = std::sin(angle * 0.5f);
+    return {axis.x * s, axis.y * s, axis.z * s, std::cos(angle * 0.5f)};
+}
+static V3 apply_aim_bias(const V3 &reference, const V3 &forward) {
+    const Quat q = quat_between(reference, {0, 0, -1});
+    return rotate(q, forward);
+}
+
 static bool aim_hit(const Pose &panel, float w, float h, const V3 &origin, const V3 &forward,
                     float &u, float &v) {
     const V3 to_origin{origin.x - panel.p.x, origin.y - panel.p.y, origin.z - panel.p.z};
@@ -151,6 +171,37 @@ int main() {
     if (std::fabs(clamp01(arm_v) - clamp01(eye_v)) < 0.2f) {
         std::printf("%-46s FAIL (origin makes no difference)\n", "arm vs eye origin");
         ++fails;
+    }
+
+    // ---- Bias removal -------------------------------------------------------------
+    //
+    // Moving the origin to the eye fixes the coordinate mismatch but leaves a second
+    // problem: the remote's aim carries a constant pitch bias. On the device the aim
+    // direction sat at dir.y = 0.14..0.21, i.e. +8..+12 degrees, while the panel is
+    // only +/-13 degrees tall -- so an absolute intersection pins the pointer to the
+    // top edge instead of the bottom one.
+    //
+    // Taking the first direction seen as "centre" and mapping only the change from
+    // it removes the bias on both axes.
+    const V3 bias_ref = {0.02f, 0.18f, -0.98f};   // natural hold, no intent yet
+    V3 centred = apply_aim_bias(bias_ref, bias_ref);
+    check("bias reference maps to straight ahead x", true, centred.x, 0.0f);
+    check("bias reference maps to straight ahead y", true, centred.y, 0.0f);
+    check("bias reference maps to straight ahead z", true, centred.z, -1.0f);
+
+    // With no bias left, the natural hold puts the cursor at the panel centre.
+    aim_hit(panel, RW, RH, {0, 0, 0}, centred, u, v);
+    check("natural hold -> cursor centred horizontally", true, u, 0.5f);
+
+    // A real aim change still moves the cursor by the right amount.
+    const V3 look_right = {0.18f, 0.18f, -0.96f};      // 9 degrees to the right
+    V3 moved = apply_aim_bias(bias_ref, look_right);
+    aim_hit(panel, RW, RH, {0, 0, 0}, moved, u, v);
+    if (u <= 0.5f) {
+        std::printf("%-46s FAIL (looking right did not move the cursor right)\n", "aim move -> cursor move");
+        ++fails;
+    } else {
+        std::printf("%-46s PASS (u=%.3f)\n", "aim move -> cursor move", u);
     }
 
     // A level gaze from the eye must not sit on an edge: the panel is centred on the

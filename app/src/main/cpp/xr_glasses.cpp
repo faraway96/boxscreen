@@ -1161,7 +1161,7 @@ private:
 
 	/** Diagnostic: 0 = no aim pose at all, 1 = only orientation, 2 = full pose. */
 	int
-	aim_pose_state()
+	aim_pose_state(XrTime display_time)
 	{
 		if (app_space == XR_NULL_HANDLE) {
 			return 0;
@@ -1171,7 +1171,7 @@ private:
 				continue;
 			}
 			XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-			if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, 0, &loc))) {
+			if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, display_time, &loc))) {
 				continue;
 			}
 			if ((loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
@@ -1183,16 +1183,34 @@ private:
 		return 0;
 	}
 
-	/** Diagnostic: which hand supplied the pose, or -1. */
+	/** Diagnostic: the aim direction in app space, or a zero vector if none. */
+XrVector3f
+aim_direction(XrTime display_time)
+{
+for (int hand = 0; hand < 2; ++hand) {
+if (aim_space[hand] == XR_NULL_HANDLE) {
+continue;
+}
+XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, display_time, &loc)) ||
+    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
+continue;
+}
+return quat_rotate(loc.pose.orientation, {0.0f, 0.0f, -1.0f});
+}
+return {0.0f, 0.0f, 0.0f};
+}
+
+/** Diagnostic: which hand supplied the pose, or -1. */
 	int
-	aim_hand()
+	aim_hand(XrTime display_time)
 	{
 		for (int hand = 0; hand < 2; ++hand) {
 			if (aim_space[hand] == XR_NULL_HANDLE) {
 				continue;
 			}
 			XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-			if (XR_SUCCEEDED(xrLocateSpace(aim_space[hand], app_space, 0, &loc)) &&
+			if (XR_SUCCEEDED(xrLocateSpace(aim_space[hand], app_space, display_time, &loc)) &&
 			    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
 				return hand;
 			}
@@ -1245,11 +1263,12 @@ private:
 			static int64_t last_log = 0;
 			const int64_t now = now_ns();
 			if (now - last_log >= 1000000000LL) {
-				LOGI("pointer: aim=%d u=%.3f v=%.3f pose=%d hand=%d",
-				     aim_visible ? 1 : 0, u, v, aim_pose_state(), aim_hand());
+				LOGI("pointer: aim=%d u=%.3f v=%.3f pose=%d hand=%d dir=(%.2f %.2f %.2f)",
+				     aim_visible ? 1 : 0, u, v, aim_pose_state(display_time),
+				     aim_hand(display_time), aim_direction(display_time).x,
+				     aim_direction(display_time).y, aim_direction(display_time).z);
 			}
 		}
-
 		// Fallback 1: an absolute trackpad position, for profiles that report one.
 		// The aim ray wins on precision, so this only fills in when no pose arrived.
 		for (uint32_t i = 0; !aim_visible && i < hand_count(); ++i) {

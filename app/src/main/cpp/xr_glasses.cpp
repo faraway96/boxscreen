@@ -1943,6 +1943,11 @@ return {0.0f, 0.0f, 0.0f};
 			}
 			app_space = next;
 			app_space_in_local = app_in_local;
+			// The new app space is anchored on the head, so where the remote is being
+			// held right now is the natural "cursor centre" for the new placement.
+			// Dropping the captured aim makes the next sample re-capture it, which is
+			// what the wearer expects after pressing recenter.
+			aim_reference_valid = false;
 			LOGI("recentered: pos=(%.2f,%.2f,%.2f)", app_in_local.position.x, app_in_local.position.y,
 			     app_in_local.position.z);
 		}

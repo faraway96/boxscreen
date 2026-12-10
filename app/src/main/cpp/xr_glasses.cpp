@@ -2183,9 +2183,15 @@ if (out == nullptr) {
 return nullptr;
 }
 float values[6] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
-GlassesClient *client = reinterpret_cast<GlassesClient *>(handle);
+(void)handle;
+// Hold the same monitor nativeStop() takes: it moves g_client out and then frees
+// the object on the render thread, so an unlocked read could touch freed memory.
+{
+std::lock_guard<std::mutex> lock(g_client_mutex);
+GlassesClient *client = current_client();
 if (client != nullptr) {
 client->pointer_state(values);
+}
 }
 env->SetFloatArrayRegion(out, 0, 6, values);
 return out;

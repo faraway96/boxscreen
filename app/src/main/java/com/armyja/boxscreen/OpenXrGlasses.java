@@ -178,8 +178,10 @@ final class OpenXrGlasses {
      * using the phone-as-controller overlay, a Bluetooth CF20 or a gamepad. Returns
      * null before the session publishes its first frame.
      */
-    public float[] pointerState() {
-        long handle = this.handle;
+    synchronized float[] pointerState() {
+        // Must hold the same monitor as stop(): nativeStop tears the session down on
+        // the render thread, so reinterpreting a handle that stop() has already
+        // cleared would read freed memory.
         if (handle == 0L) return null;
         try {
             return nativePointerState(handle);

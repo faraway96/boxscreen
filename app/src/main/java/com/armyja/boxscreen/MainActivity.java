@@ -2456,7 +2456,10 @@ public final class MainActivity extends Activity {
     /** Samples the OpenXR action set and drives the on-panel pointer. */
     private void pollXrPointer() {
         final MousePointerView pointer = mousePointerView;
-        if (pointer == null || displayService == null) return;
+        // The glasses session restarts on every display change, and pollXrPointer is
+        // queued on the main looper: by the time it runs the view or the session may
+        // already be gone.
+        if (!glassesMode || pointer == null || displayService == null || !glasses.isRunning()) return;
         final float[] state = glasses.pointerState();
         if (state == null || state.length < 6) return;
         final boolean visible = state[2] > 0.5f;
@@ -6951,9 +6954,12 @@ public final class MainActivity extends Activity {
          * reports a panel coordinate, not a phone-screen coordinate.
          */
         void showXrPointer(float x, float y) {
+            final int w = getWidth();
+            final int h = getHeight();
+            if (w <= 0 || h <= 0) return;
             boolean wasVisible = pointerVisible;
-            virtualPointerX = Math.max(0f, Math.min(getWidth() > 0 ? getWidth() - 1f : x, x));
-            virtualPointerY = Math.max(0f, Math.min(getHeight() > 0 ? getHeight() - 1f : y, y));
+            virtualPointerX = Math.max(0f, Math.min(w - 1f, x));
+            virtualPointerY = Math.max(0f, Math.min(h - 1f, y));
             pointerX = virtualPointerX;
             pointerY = virtualPointerY;
             pointerVisible = true;

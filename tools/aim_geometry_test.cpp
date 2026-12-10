@@ -115,6 +115,54 @@ int main() {
     check("level gaze on a low panel -> v=0.464",
           aim_hit(panel, W, H, {0, 0, 0}, {0, 0, -1}, u, v), v, 0.464f);
 
+    // ---- Regression: the aim origin is NOT the eye -------------------------------
+    //
+    // The CV10 remote's aim pose reports a valid position, and MONADO synthesises it
+    // with an arm model (cv10_pose_models.c, cv10_arm_model_apply): a wrist roughly
+    // 0.75 m below the head plus a 0.65 m forearm, i.e. around (0.22, -0.75, -0.39)
+    // when pointing level. Treating that wrist as the eye makes every ray start a
+    // metre below the panel and slope back up to it, so the hit lands far below the
+    // centre -- at or past the bottom edge for any realistic aim.
+    //
+    // Measured on the device: aim direction (0.02, 0.20, -0.98) produced a pointer
+    // pinned at v = 1.000 on 3024 out of 3024 samples, while u drifted across
+    // 0.704..0.829. Reproduce that against the geometry the device actually runs.
+    const V3 wrist{0.22f, -0.75f, -0.39f};
+    const V3 measured_dir{0.02f, 0.20f, -0.98f};
+
+    // Real runtime geometry: 1.2 m away at 45 degrees horizontal FOV, 16:9.
+    const float RW = 2.0f * 1.2f * std::tan(45.0f * 0.5f * 3.14159265358979f / 180.0f);
+    const float RH = RW / (16.0f / 9.0f);
+
+    // From the synthesised wrist, the very same aim lands far past the bottom edge
+    // and clamps to exactly 1.000 -- the device symptom.
+    float arm_v = 0.0f;
+    aim_hit(panel, RW, RH, wrist, measured_dir, u, arm_v);
+    check("arm-model origin clamps to the bottom edge", true, clamp01(arm_v), 1.0f);
+
+    // From the eye, the same direction is an ordinary "aim slightly up" ray and
+    // stays well inside the panel -- the behaviour the fix restores.
+    float eye_v = 0.0f;
+    aim_hit(panel, RW, RH, {0, 0, 0}, measured_dir, u, eye_v);
+    check("eye origin keeps the pointer on the panel", true, clamp01(eye_v), 0.0f);
+    check("eye origin puts u near the middle", true, u, 0.525f);
+
+    // The two must differ, or this regression test would pass on the broken code.
+    if (std::fabs(clamp01(arm_v) - clamp01(eye_v)) < 0.2f) {
+        std::printf("%-46s FAIL (origin makes no difference)\n", "arm vs eye origin");
+        ++fails;
+    }
+
+    // A level gaze from the eye must not sit on an edge: the panel is centred on the
+    // eye horizontally, so a forward ray belongs at u = 0.5 and above centre.
+    aim_hit(panel, RW, RH, {0, 0, 0}, {0, 0, -1}, u, v);
+    if (v <= 0.0f || v >= 1.0f || u <= 0.0f || u >= 1.0f) {
+        std::printf("%-46s FAIL (level gaze hit an edge)\n", "level gaze stays on panel");
+        ++fails;
+    } else {
+        std::printf("%-46s PASS (u=%.3f v=%.3f)\n", "level gaze stays on panel", u, v);
+    }
+
     std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASS", fails, fails == 1 ? "" : "s");
     return fails != 0;
 }

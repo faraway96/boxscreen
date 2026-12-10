@@ -1101,9 +1101,19 @@ private:
 		if (app_space == XR_NULL_HANDLE) {
 			return false;
 		}
-		// CV10 is a 3DoF headset: only the orientation is tracked, so requiring a valid
-		// position here would keep the pointer from ever appearing. The ray origin then
-		// falls back to the app-space origin, which is where the head is after recentering.
+		// CV10 is a 3DoF headset: only the orientation is tracked. The panel is placed
+		// in app space, and app space is re-anchored on the head by apply_recenter(),
+		// so the eye always sits at the app-space origin. The aim ray therefore has to
+		// start there too, or the ray and the panel are measured from different points.
+		//
+		// The position the runtime does report must NOT be used. MONADO synthesises it
+		// with an arm model (cv10_pose_models.c: cv10_arm_model_apply) -- a wrist about
+		// 0.75 m below the head plus a 0.65 m forearm, landing near (0.22, -0.75, -0.39)
+		// for a level aim. Starting the ray there points it back up at the panel from a
+		// metre below, so the hit lands past the bottom edge and the pointer pins to
+		// v = 1.000 on every frame while u still drifts. (Measured on the device before
+		// this fix: 3024/3024 samples at v = 1.000.)
+		//
 		// Try each hand: whichever remote is held reports a valid aim pose.
 		XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
 		bool have_aim = false;
@@ -1119,9 +1129,6 @@ private:
 				continue;
 			}
 			location = candidate;
-			if ((candidate.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0) {
-				location.pose.position = {0.0f, 0.0f, 0.0f};
-			}
 			have_aim = true;
 		}
 		if (!have_aim) {
@@ -1135,8 +1142,9 @@ private:
 			return false;
 		}
 
-		// The aim space points down -Z, matching the quad layer's convention.
-		const XrVector3f origin = location.pose.position;
+		// The aim space points down -Z, matching the quad layer's convention. The ray
+		// starts at the eye (app-space origin), never at the posed wrist -- see above.
+		const XrVector3f origin = {0.0f, 0.0f, 0.0f};
 		const XrVector3f forward = quat_rotate(location.pose.orientation, {0.0f, 0.0f, -1.0f});
 		// Work in panel-local space so the panel plane is simply z == 0.
 		const XrVector3f to_origin{origin.x - panel_pose.position.x, origin.y - panel_pose.position.y,
@@ -1263,6 +1271,7 @@ return {0.0f, 0.0f, 0.0f};
 			static int64_t last_log = 0;
 			const int64_t now = now_ns();
 			if (now - last_log >= 1000000000LL) {
+				last_log = now;
 				LOGI("pointer: aim=%d u=%.3f v=%.3f pose=%d hand=%d dir=(%.2f %.2f %.2f)",
 				     aim_visible ? 1 : 0, u, v, aim_pose_state(display_time),
 				     aim_hand(display_time), aim_direction(display_time).x,

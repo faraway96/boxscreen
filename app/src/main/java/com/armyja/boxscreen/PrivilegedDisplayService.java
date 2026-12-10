@@ -96,6 +96,22 @@ public final class PrivilegedDisplayService extends IDisplayService.Stub {
         }
     }
 
+    /**
+     * Whether this service owns the given display id.
+     *
+     * <p>Two virtual displays can be live at once: the desktop ({@link #virtualDisplay})
+     * and the glasses app display ({@link #secondDisplay}). Input aimed at either one
+     * is still input aimed at a display this service created.
+     */
+    private boolean ownsDisplay(int displayId) {
+        if (virtualDisplay != null && virtualDisplay.getDisplay() != null
+                && virtualDisplay.getDisplay().getDisplayId() == displayId) {
+            return true;
+        }
+        return secondDisplay != null && secondDisplay.getDisplay() != null
+                && secondDisplay.getDisplay().getDisplayId() == displayId;
+    }
+
     @Override
     public synchronized int getVirtualDisplayId() {
         return virtualDisplay == null || virtualDisplay.getDisplay() == null
@@ -553,8 +569,10 @@ public final class PrivilegedDisplayService extends IDisplayService.Stub {
     @Override
     @SuppressLint("BlockedPrivateApi")
     public boolean injectInputEvent(MotionEvent event, int displayId) {
-        if (event == null || virtualDisplay == null || virtualDisplay.getDisplay() == null
-                || displayId != virtualDisplay.getDisplay().getDisplayId()) {
+        // Accept either display this service owns. Glasses mode runs an app display
+        // (createSecondDisplay) alongside the desktop, and the pointer is aimed at
+        // the app display; checking only virtualDisplay rejected every such event.
+        if (event == null || !ownsDisplay(displayId)) {
             return false;
         }
         MotionEvent forwarded = null;

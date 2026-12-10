@@ -1159,6 +1159,48 @@ private:
 	}
 
 
+	/** Diagnostic: 0 = no aim pose at all, 1 = only orientation, 2 = full pose. */
+	int
+	aim_pose_state()
+	{
+		if (app_space == XR_NULL_HANDLE) {
+			return 0;
+		}
+		for (int hand = 0; hand < 2; ++hand) {
+			if (aim_space[hand] == XR_NULL_HANDLE) {
+				continue;
+			}
+			XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+			if (XR_FAILED(xrLocateSpace(aim_space[hand], app_space, 0, &loc))) {
+				continue;
+			}
+			if ((loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0) {
+				continue;
+			}
+			const bool pos = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+			return pos ? 2 : 1;
+		}
+		return 0;
+	}
+
+	/** Diagnostic: which hand supplied the pose, or -1. */
+	int
+	aim_hand()
+	{
+		for (int hand = 0; hand < 2; ++hand) {
+			if (aim_space[hand] == XR_NULL_HANDLE) {
+				continue;
+			}
+			XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+			if (XR_SUCCEEDED(xrLocateSpace(aim_space[hand], app_space, 0, &loc)) &&
+			    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+				return hand;
+			}
+		}
+		return -1;
+	}
+
+
 	/**
 	* Samples the action set once per frame and publishes a pointer position.
 	*
@@ -1203,8 +1245,8 @@ private:
 			static int64_t last_log = 0;
 			const int64_t now = now_ns();
 			if (now - last_log >= 1000000000LL) {
-				last_log = now;
-				LOGI("pointer: aim=%d u=%.3f v=%.3f", aim_visible ? 1 : 0, u, v);
+				LOGI("pointer: aim=%d u=%.3f v=%.3f pose=%d hand=%d",
+				     aim_visible ? 1 : 0, u, v, aim_pose_state(), aim_hand());
 			}
 		}
 
